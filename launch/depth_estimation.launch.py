@@ -1,32 +1,64 @@
 import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
-def generate_launch_description():
-    pkg_dir = get_package_share_directory('depth_estimation_ros2')
+PARAMS = 'depth_params.yaml'
 
-    params_file = os.path.join(pkg_dir, 'config', 'depth_params.yaml')
 
-    depth_estimation_node = Node(
+def package_root():
+    """The package's source folder when the workspace was built with --symlink-install (files added after the build, such as the
+    TensorRT engine and the drone's calibration, are then found without rebuilding); otherwise the installed share folder."""
+    share = get_package_share_directory('depth_estimation_ros2')
+    return os.path.dirname(os.path.dirname(os.path.realpath(os.path.join(share, 'config', PARAMS))))
+
+
+def launch_setup(context, *args, **kwargs):
+    root = package_root()
+    # defaults that depend on where the package lives; the parameter files below override them when they set the same keys
+    defaults = {
+        'engine_path': os.path.join(root, 'models', 'f7_b224_s2d.plan'),
+        'body_mask_dir': os.path.join(root, 'config', 'body_masks', 'fleet'),
+    }
+    # Calibration of this drone: the launch argument, else the package's config/calibration folder, else the calibration the fleet's
+    # self-calibration deployed for the VIO (~/vio_calib/current, with its lens terms in flight_stiffness.env)
+    chain = LaunchConfiguration('calibration_file').perform(context)
+    local = os.path.join(root, 'config', 'calibration', 'kalibr_imucam_chain.yaml')
+    vio = os.path.expanduser('~/vio_calib/current')
+    if chain:
+        defaults['calibration_file'] = chain
+    elif os.path.exists(local) or not os.path.exists(os.path.join(vio, 'kalibr_imucam_chain.yaml')):
+        defaults['calibration_file'] = local
+    else:
+        defaults['calibration_file'] = os.path.join(vio, 'kalibr_imucam_chain.yaml')
+        if os.path.exists(os.path.join(vio, 'flight_stiffness.env')):
+            defaults['lens_terms_file'] = os.path.join(vio, 'flight_stiffness.env')
+    params = [defaults, LaunchConfiguration('params_file').perform(context)]
+    # settings of THIS drone (lens terms, its own masks, ...): a file that git does not track, so updates of the package keep it
+    drone = LaunchConfiguration('drone_params_file').perform(context) or os.path.join(root, 'config', 'calibration', 'drone_params.yaml')
+    if os.path.exists(drone):
+        params.append(drone)
+    return [Node(
         package='depth_estimation_ros2',
         executable='depth_estimation_node',
         name='depth_estimation_node',
         output='screen',
         emulate_tty=True,
-        parameters=[params_file]
-    )
+        parameters=params,
+    )]
 
-    # --- ADDED NODE ---
-    # Publishes a static transform from 'world' to 'base_link' at 0,0,0
-    # static_tf_publisher = Node(
-    #     package='tf2_ros',
-    #     executable='static_transform_publisher',
-    #     name='static_world_broadcaster',
-    #     arguments=['0', '0', '0', '0', '0', '0', 'world', 'drone_centroid']
-    # )
 
+def generate_launch_description():
+    share = get_package_share_directory('depth_estimation_ros2')
     return LaunchDescription([
-        # static_tf_publisher,  # Add the new node to the launch description
-        depth_estimation_node
+        DeclareLaunchArgument('params_file', default_value=os.path.join(share, 'config', PARAMS),
+                              description='Parameter file of the depth node'),
+        DeclareLaunchArgument('calibration_file', default_value='',
+                              description='Camera chain of this drone (default: config/calibration/kalibr_imucam_chain.yaml, '
+                                          'else ~/vio_calib/current/kalibr_imucam_chain.yaml)'),
+        DeclareLaunchArgument('drone_params_file', default_value='',
+                              description='Optional per-drone parameter file (default: config/calibration/drone_params.yaml if it exists)'),
+        OpaqueFunction(function=launch_setup),
     ])

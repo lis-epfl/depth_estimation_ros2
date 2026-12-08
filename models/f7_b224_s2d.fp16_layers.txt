@@ -1,0 +1,8 @@
+/refiner/corr_feat1/corr_feat1.0/Conv
+/refiner/corr_feat1/corr_feat1.2/Conv
+/refiner/corr_feat2/corr_feat2.0/Conv
+/refiner/corr_feat2/corr_feat2.2/Conv
+/refiner/disp_feat/disp_feat.0/Conv
+/refiner/disp_feat/disp_feat.2/Conv
+/refiner/disp_corr_ctx_cat/disp_corr_ctx_cat.0/Conv
+/refiner/disp_corr_ctx_cat/disp_corr_ctx_cat.2/Conv

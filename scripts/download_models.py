@@ -1,57 +1,94 @@
 #!/usr/bin/env python3
+"""Make the depth network ready on this machine (the name is kept from the previous package: the swarm-nxt playbook calls it).
+
+1. Checks the network files in models/ (they are part of the repository; a missing file is fetched from the GitHub release).
+2. Provides the TensorRT engine models/f7_b224_s2d.plan if it does not exist yet:
+   - on a Jetson Orin with TensorRT 10.3 (JetPack 6.x): the engine shipped in models/ (built on an Orin NX; the engine the published
+     accuracy and timing were measured with), after checking that it loads;
+   - otherwise: built for this GPU by scripts/build_engine.py (several minutes).
+
+    python3 scripts/download_models.py [--precision mixed|fp16] [--no-engine] [--build]   (--build: never use the shipped engine)"""
+import argparse
 import os
 import sys
 import urllib.request
 
-# --- CONFIGURATION ---
-# Replace with your actual username and release tag
-VERSION = "v1.0.0"
-BASE_URL = f"https://github.com/lis-epfl/depth_estimation_ros2/releases/download/{VERSION}/"
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import build_engine as BE  # noqa: E402
 
-# The specific S2M2 files you requested
-FILES_TO_DOWNLOAD = [
-    "S2M2_S_256_160_v2_torch29.onnx",
-    "S2M2_S_256_160_v2_torch29.onnx.data"
-]
+VERSION = 'v2.0.0'
+BASE_URL = f'https://github.com/lis-epfl/depth_estimation_ros2/releases/download/{VERSION}/'
+FILES = [BE.NAME + '.onnx', BE.NAME + '.calib.cache', BE.NAME + '.fp16_layers.txt', BE.NAME + '.float_out_layers.txt']
+SHIPPED = BE.NAME + '.orin_trt10.3.plan'                  # prebuilt for Jetson Orin (sm_87) + TensorRT 10.3
 
-def progress_hook(count, block_size, total_size):
-    percent = int(count * block_size * 100 / total_size)
-    sys.stdout.write(f"\rDownloading: {percent}%")
-    sys.stdout.flush()
+
+def is_orin():
+    try:
+        return 'orin' in open('/proc/device-tree/model').read().lower()
+    except OSError:
+        return False
+
+
+def engine_loads(path):
+    import tensorrt as trt
+    rt = trt.Runtime(trt.Logger(trt.Logger.ERROR))
+    eng = rt.deserialize_cuda_engine(open(path, 'rb').read())
+    return eng is not None and eng.get_tensor_shape('input_lr') == (8, 48, 112, 144)
+
 
 def main():
-    # 1. Determine paths based on THIS script's location
-    # This ensures files go into 'src/depth_estimation_ros2/models'
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    package_root = os.path.dirname(script_dir) # Go up one level from scripts/
-    models_dir = os.path.join(package_root, 'models')
-
-    if not os.path.exists(models_dir):
-        os.makedirs(models_dir)
-        print(f"Created directory: {models_dir}")
-
-    print(f"Target Directory: {models_dir}")
-
-    # 2. Download files
-    for filename in FILES_TO_DOWNLOAD:
-        dest_path = os.path.join(models_dir, filename)
-
-        if os.path.exists(dest_path):
-            print(f" - {filename} exists. Skipping.")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--precision', choices=('mixed', 'fp16'), default='mixed')
+    ap.add_argument('--no-engine', action='store_true', help='only check / fetch the files')
+    ap.add_argument('--build', action='store_true', help='build the engine even where the shipped one would fit')
+    a = ap.parse_args()
+    os.makedirs(BE.MODELS, exist_ok=True)
+    for name in FILES:
+        dst = os.path.join(BE.MODELS, name)
+        if os.path.exists(dst) and os.path.getsize(dst) > 0:
+            print(f' - {name}: present')
             continue
-
-        url = BASE_URL + filename
+        print(f' - {name}: missing, fetching {BASE_URL + name}')
         try:
-            print(f" - Fetching {filename}...")
-            urllib.request.urlretrieve(url, dest_path, reporthook=progress_hook)
-            print(" Done.")
-        except Exception as e:
-            print(f"\nError downloading {url}: {e}")
-            # Optional: remove partial file on failure
-            if os.path.exists(dest_path):
-                os.remove(dest_path)
+            urllib.request.urlretrieve(BASE_URL + name, dst + '.part')
+            os.replace(dst + '.part', dst)
+        except Exception as ex:  # noqa: BLE001
+            if os.path.exists(dst + '.part'):
+                os.remove(dst + '.part')
+            raise SystemExit(f'cannot fetch {name}: {ex}')
+    onnx = os.path.join(BE.MODELS, FILES[0])
+    if BE.md5(onnx) != BE.ONNX_MD5:
+        print(f'WARNING: {onnx} is not the released F7 network (md5 differs)')
+    if a.no_engine:
+        return
+    try:
+        import tensorrt  # noqa: F401
+    except ImportError:
+        print('The tensorrt Python module is not installed here: the engine was NOT built. On the drone run\n'
+              '    python3 scripts/build_engine.py')
+        return
+    import shutil
+    import tensorrt as trt
+    plan = os.path.join(BE.MODELS, BE.NAME + '.plan')
+    if os.path.exists(plan):
+        print(f'{plan} exists (delete it, or run scripts/build_engine.py --force, to make a new one)')
+        return
+    shipped = os.path.join(BE.MODELS, SHIPPED)
+    if not a.build and a.precision == 'mixed' and os.path.exists(shipped) and is_orin() and trt.__version__.startswith('10.3.'):
+        if engine_loads(shipped):
+            shutil.copyfile(shipped, plan + '.tmp'); os.replace(plan + '.tmp', plan)
+            print(f'engine: {plan} = the shipped Orin engine ({SHIPPED})')
+            return
+        print('the shipped Orin engine does not load here: building one')
+    try:
+        BE.build(onnx, plan, a.precision, os.path.join(BE.MODELS, BE.NAME + '.timing.cache'))
+    except SystemExit as ex:
+        if a.precision != 'mixed':
+            raise
+        print(f'{ex}\nThe mixed-precision build failed: building an FP16 engine instead (slower: about 45 ms per set on an Orin NX).')
+        BE.build(onnx, plan, 'fp16', os.path.join(BE.MODELS, BE.NAME + '.timing.cache'), force=True)
 
-    print("\nAll models downloaded to source directory.")
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

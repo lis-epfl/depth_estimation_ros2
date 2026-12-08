@@ -1,21 +1,22 @@
-# ignore the calibration mappings
-config/final_maps_*
+# TensorRT engines are built per machine (scripts/download_models.py); never commit them
+models/*.plan
+!models/f7_b224_s2d.orin_trt10.3.plan
+models/*.plan.json
+models/*.plan.tmp
+models/*.timing.cache
 
-# ignore all the models because they are too big for github and will be downloaded form somewhere else
-models
+# per-drone calibration copied onto each drone (keep the example)
+config/calibration/*
+!config/calibration/README.md
+!config/calibration/example_kalibr_imucam_chain.yaml
 
-# ignore temp files
+# temp files
 *~
-
-# ignore vim temp files
 *.swp
 *.swo
 *.swn
-
-# Runtime-python
 *.pyc
-
+__pycache__/
 .gitman
 .gitman.old
-
 html/

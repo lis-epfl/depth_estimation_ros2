@@ -1,14 +1,19 @@
-#include "depth_estimation_ros2/depth_estimation.hpp"
-#include "rclcpp/rclcpp.hpp"
+#include <rclcpp/rclcpp.hpp>
 
-int main(int argc, char * argv[])
-{
+#include "depth_estimation_ros2/depth_estimation.hpp"
+
+int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
-  rclcpp::executors::SingleThreadedExecutor exec;
-  rclcpp::NodeOptions options;
-  auto node = std::make_shared<depth_estimation::DepthEstimation>(options);
-  exec.add_node(node);
-  exec.spin();
+  try {
+    auto node = std::make_shared<depth_estimation::DepthEstimation>();
+    rclcpp::executors::MultiThreadedExecutor exec(rclcpp::ExecutorOptions(), 2);
+    exec.add_node(node);
+    exec.spin();
+  } catch (const std::exception& e) {
+    RCLCPP_FATAL(rclcpp::get_logger("depth_estimation_node"), "%s", e.what());
+    rclcpp::shutdown();
+    return 1;
+  }
   rclcpp::shutdown();
   return 0;
 }

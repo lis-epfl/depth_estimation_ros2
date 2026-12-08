@@ -1,0 +1,58 @@
+%YAML:1.0
+# EXAMPLE ONLY: nominal rig geometry and typical lens values. Replace it with the calibration of your drone.
+
+cam0:
+  T_imu_cam:
+    - [0.7071067812, 0.0000000000, -0.7071067812, -0.0748118974]
+    - [0.7071067812, 0.0000000000, 0.7071067812, 0.0748118974]
+    - [0.0000000000, -1.0000000000, 0.0000000000, 0.0400000000]
+    - [0.0000000000, 0.0000000000, 0.0000000000, 1.0000000000]
+  camera_model: pinhole
+  distortion_coeffs: [0.0925, -0.0270, -0.0030, 0.0008]
+  distortion_model: equidistant
+  intrinsics: [252.5, 252.5, 640.0, 400.0]
+  resolution: [1280, 800]
+  rostopic: /cam0/image_raw
+  timeshift_cam_imu: 0.0
+
+cam1:
+  T_imu_cam:
+    - [0.7071067812, 0.0000000000, 0.7071067812, 0.0748118974]
+    - [-0.7071067812, 0.0000000000, 0.7071067812, 0.0748118974]
+    - [0.0000000000, -1.0000000000, 0.0000000000, 0.0400000000]
+    - [0.0000000000, 0.0000000000, 0.0000000000, 1.0000000000]
+  camera_model: pinhole
+  distortion_coeffs: [0.0925, -0.0270, -0.0030, 0.0008]
+  distortion_model: equidistant
+  intrinsics: [252.5, 252.5, 640.0, 400.0]
+  resolution: [1280, 800]
+  rostopic: /cam1/image_raw
+  timeshift_cam_imu: 0.0
+
+cam2:
+  T_imu_cam:
+    - [-0.7071067812, 0.0000000000, 0.7071067812, 0.0748118974]
+    - [-0.7071067812, 0.0000000000, -0.7071067812, -0.0748118974]
+    - [0.0000000000, -1.0000000000, 0.0000000000, 0.0400000000]
+    - [0.0000000000, 0.0000000000, 0.0000000000, 1.0000000000]
+  camera_model: pinhole
+  distortion_coeffs: [0.0925, -0.0270, -0.0030, 0.0008]
+  distortion_model: equidistant
+  intrinsics: [252.5, 252.5, 640.0, 400.0]
+  resolution: [1280, 800]
+  rostopic: /cam2/image_raw
+  timeshift_cam_imu: 0.0
+
+cam3:
+  T_imu_cam:
+    - [-0.7071067812, 0.0000000000, -0.7071067812, -0.0748118974]
+    - [0.7071067812, 0.0000000000, -0.7071067812, -0.0748118974]
+    - [0.0000000000, -1.0000000000, 0.0000000000, 0.0400000000]
+    - [0.0000000000, 0.0000000000, 0.0000000000, 1.0000000000]
+  camera_model: pinhole
+  distortion_coeffs: [0.0925, -0.0270, -0.0030, 0.0008]
+  distortion_model: equidistant
+  intrinsics: [252.5, 252.5, 640.0, 400.0]
+  resolution: [1280, 800]
+  rostopic: /cam3/image_raw
+  timeshift_cam_imu: 0.0

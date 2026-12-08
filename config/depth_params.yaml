@@ -1,80 +1,100 @@
+# depth_estimation_ros2: F7 omnidirectional depth, development settings (debug picture and timing report on).
 depth_estimation_node:
   ros__parameters:
-    # Subscriber topic for the 4-in-1 concatenated compressed image
-    input_image_topic: "/oak_ffc_4p_driver_node/image_raw"
+    # ---------------------------------------------------------------------------------------------- inputs
+    # The four camera topics, in the order cam0..cam3 of the calibration file (OAK FFC 4P: CAM_A..CAM_D).
+    input_image_topics:
+      - "/oak_ffc_4p_driver_node/CAM_A/compressed"
+      - "/oak_ffc_4p_driver_node/CAM_B/compressed"
+      - "/oak_ffc_4p_driver_node/CAM_C/compressed"
+      - "/oak_ffc_4p_driver_node/CAM_D/compressed"
+    # true: sensor_msgs/CompressedImage (JPEG); false: sensor_msgs/Image (bgr8, rgb8 or mono8)
+    use_compressed_image: true
+    # "exact": the four images of a set carry the same stamp (the driver stamps them so); "approx": within sync_slop_seconds
+    sync_policy: "exact"
+    sync_slop_seconds: 0.005
 
-    # if true use compressed image
-    use_compressed_image: false
+    # ---------------------------------------------------------------------------------------------- calibration (per drone)
+    # kalibr / OpenVINS camera chain of THIS drone: cam0..cam3 with intrinsics, equidistant distortion_coeffs, resolution and
+    # T_imu_cam (or T_cam_imu). The same file the VIO uses. Default (set by the launch file):
+    # <package>/config/calibration/kalibr_imucam_chain.yaml. Per-drone settings that must survive updates of the package go
+    # into <package>/config/calibration/drone_params.yaml (same format as this file; loaded last when it exists).
+    # calibration_file: "/absolute/path/kalibr_imucam_chain.yaml"
+    # Optional non-radial lens terms of the self-calibration: a file with "p1,p2,s;..." for the four cameras, or the VIO's
+    # flight_stiffness.env (OV_NONRADIAL line). Set by the launch file when the calibration comes from ~/vio_calib/current.
+    # lens_terms_file: "/absolute/path/lens_terms.env"
+    # Radius of the lens image circle in focal lengths, per camera (self-calibration "theta_max"); 0 = use lens_fov_limit_deg.
+    lens_theta_max: [0.0, 0.0, 0.0, 0.0]
+    # Half field of view used when lens_theta_max is 0.
+    lens_fov_limit_deg: 103.0
+    # Folder with cam0.png..cam3.png (camera resolution, 255 = keep, 0 = drone body / propeller guard). "" = no masks.
+    # Default (set by the launch file): <package>/config/body_masks/fleet, a mask that is safe for every drone of the fleet.
+    # A mask made for the drone (scripts/make_body_masks.py) keeps more of the view.
+    # body_mask_dir: "/absolute/path/body_masks/nxt7"
+    # Optional 4x4 row-major transform from the calibration (IMU) frame to the frame the points are published in.
+    # Leave it out when the IMU frame is the drone frame (x forward, y left, z up).
+    # body_from_calib: [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, 0.0, 0.0, 1.0]
 
-    # --- REQUIRED: Path to the transform config file. ---
-    transform_config_path: "/home/toumieh/ros2_ws/src/depth_estimation_ros2/config/cam0_to_centroid.yaml"
+    # ---------------------------------------------------------------------------------------------- network
+    # TensorRT engine built on this machine by scripts/download_models.py (or scripts/build_engine.py).
+    # Default (set by the launch file): <package>/models/f7_b224_s2d.plan
+    # engine_path: "/absolute/path/f7_b224_s2d.plan"
 
-    # Path to the ONNX model. Use an absolute path.
-    onnx_model_path: "/home/toumieh/ros2_ws/src/depth_estimation_ros2/models/S2M2_S_256_160_v2_torch29.onnx"
+    # Learned fine refinement stage (README "Fine refinement stage"): refines the disparity on the native 4.4 px/deg image pair after the
+    # network. Round-26 weights (f7_refine_r26_fast.frf, the default since 2026-12-08; a version-4 weights file, read by this package's
+    # round-26 build only): the round-25 stage with its similarities computed on every second row and its head on 2 x 1 pixel blocks
+    # (two 3x3 layers, 32 wide, the second dilated), trained on from the round-25 weights with the TensorRT engine's disparity offset
+    # simulated (the weights remove that offset themselves: keep disp_offset off). Development sets with the shipped engine's offset,
+    # pixels off by more than 10 % at 8-12 m: 10.26 % (round-25 weights f7_refine_r25.frf) -> 9.99 % (these); fewer false alarms next
+    # to wires, better on every row of the real-flight check; thin / wire detection 0.2-0.4 points lower than f7_refine_r25.frf.
+    # MEASURED on the Orin NX (2026-12-08): 38.78 ms of GPU per set (network alone 36.76 ms; the 25 Hz budget is 40 ms) and 25.0 clouds
+    # per second with none skipped at 25 Hz in. Other weights in models/ (README): "f7_refine_r25.frf" (round 25, the default until
+    # 2026-12-08: 39.37 ms, the best thin-structure / cable detection), "f7_refine_r26_min.frf" (round 26: 38.47 ms),
+    # "f7_refine_r25_fast.frf" (round 25, 39.09 ms), "f7_refine_r24c2w.frf" (round-24 default, 39.36 ms), "f7_refine_r24.frf" (39.33 ms),
+    # "f7_refine_r24_fast.frf" (39.07 ms), "f7_refine_r24c2.frf" (39.20 ms), "f7_refine.frf" (round 23, 39.52 ms). A weights file in
+    # <package>/models or an absolute path; "" = off (exactly the pipeline without the stage).
+    # CC BY-NC 4.0 weights.
+    refine_model: "f7_refine_r26_fast.frf"
 
-    # ONNX Runtime execution provider: "tensorrt", "cuda", or "cpu"
-    execution_provider: "tensorrt"
+    # Correction of the TensorRT engine's constant disparity offset against the network it was built from (grid px, added to every
+    # disparity > 0). The shipped Orin engine reads 0.0165 px low (+0.9 % range at 10 m); 0.0165 removes that bias and gives 0.2 points
+    # fewer wrong pixels at 8-12 m with the refinement stage, but 0.07 points more false alarms next to wires (the engine's bias was
+    # hiding some). Off by default; only valid for the engine it was measured on, and only with the older refinement weights:
+    # the round-25 and round-26 weights (f7_refine_r25*.frf, f7_refine_r26*.frf, the default included) remove the offset themselves
+    # (keep this off with them).
+    # disp_offset: 0.0165
 
-    # Type of the ONNX model: "hitnet" or "crestereo" or "s2m2"
-    model_type: "s2m2"
+    # Blur and resample the fisheye images on the GPU (true, recommended: about 1 ms of GPU time instead of about 25 ms of four CPU
+    # cores on the Orin NX) or on the CPU with OpenCV (false).
+    gpu_preprocessing: true
 
-    # List of stereo pairs to process
-    stereo_pairs: ["0_1", "1_2", "2_3", "3_0"]
-
-    # --- Dynamic Calibration Path Parameters ---
-    # Base path where all calibration folders (e.g., 'final_maps_120_160') are stored.
-    calibration_base_path: "/home/toumieh/ros2_ws/src/depth_estimation_ros2/config"
-
-    # The resolution folder to use. This should match the folder name suffix.
-    calibration_resolution: "256_160"
-
-    # Whether to publish a single, combined point cloud.
-    publish_combined_pointcloud: true
-
-    # Topic for the combined point cloud.
-    combined_pointcloud_topic: "/depth/pointcloud/combined"
-
-    # The coordinate frame for the output point cloud(s).
+    # ---------------------------------------------------------------------------------------------- output
+    # Frame of the published points: the drone body frame (x forward, y left, z up).
     pointcloud_frame_id: "world"
+    publish_combined_pointcloud: true
+    combined_pointcloud_topic: "/depth/pointcloud/combined"
+    # Also one cloud per camera on /depth/pointcloud/cam_0 .. cam_3 (only built when someone subscribes)
+    publish_camera_pointclouds: false
+    # Keep a point when the network's trust in it (confidence x visibility, 0..1) is at least this. Lower = more points,
+    # more wrong ones; 0.9 is the setting of the flight videos.
+    trust_min: 0.9
+    # Range limits in metres from the camera, and the pixel step (1 = every pixel, 2 = every second in both directions).
+    range_min: 0.3
+    range_max: 40.0
+    point_stride: 1
+    # Pixels no camera pair measured but filled from a neighbour within 3 px (no trust value): off by default.
+    keep_filled_pixels: false
 
-    # if true, only publish the points we are sure about for s2m2
-    filter_disparity: false
+    # Field of view reported by the ~/get_camera_info service for each camera (the planner clears free space inside it).
+    # The node measures 120 x 120 deg per camera, centred 8 deg above the horizontal, without the corners: inside 120 x 100 deg
+    # more than 99.6 % of the directions have a value. Keep the reported cone inside that.
+    camera_info_hfov_deg: 110.0
+    camera_info_vfov_deg: 100.0
+    camera_info_tilt_deg: 8.0
 
-    # if true then run with nvidia multi-stream; if false run sequentially
-    run_parallel: true
-
-    # if true send debug image over ros2 topic
+    # ---------------------------------------------------------------------------------------------- diagnostics
+    # JPEG picture of the four depth windows on /depth/debug_grid/compressed (every debug_grid_every-th set, only when subscribed)
     debug_grid: true
-
-    # if true compute time in the terminal
+    debug_grid_every: 3
+    # Print rate, timing and latency every 5 s
     verbose: true
-
-    # --- NEW: Async Pointcloud Parameters ---
-    # Number of worker threads for async pointcloud generation
-    # Recommended: 2-4 depending on CPU cores available
-    num_pointcloud_workers: 2
-
-    # =====================================================
-    # DEPTH CORRECTION PARAMETERS
-    # =====================================================
-    # Depth corrections are loaded from the calibration folder:
-    #   <calibration_base_path>/final_maps_<resolution>/depth_corrections.yaml
-    #
-    # Example depth_corrections.yaml:
-    #   depth_correction:
-    #     baseline_scales: [1.07, 1.45, 0.92, 1.04]
-    #     disparity_offsets: [1.0, 0.5, -0.9, 1.0]
-    #
-    # Order matches stereo_pairs: ["0_1", "1_2", "2_3", "3_0"]
-    # If file is missing, defaults to no correction (scale=1.0, offset=0.0)
-
-    # --- Logging Parameters ---
-    # CSV columns: timestamp, preprocess_ms, inference_wall_ms,
-    #              then for each pair: rect_ms, infer_ms, cloud_ms, viz_ms
-
-    # --- Logging Parameters ---
-    # CSV columns: timestamp, preprocess_ms, inference_wall_ms,
-    #              then for each pair: rect_ms, infer_ms, cloud_ms, viz_ms
-    logging:
-      enabled: true
-      directory: "/tmp/depth_logs"
