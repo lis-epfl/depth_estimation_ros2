@@ -69,8 +69,11 @@ depth_estimation_node:
     gpu_preprocessing: true
 
     # ---------------------------------------------------------------------------------------------- output
-    # Frame of the published points: the drone body frame (x forward, y left, z up).
-    pointcloud_frame_id: "drone_centroid"
+    # Frame of the published points: the drone body frame (x forward, y left, z up). It is set by the launch argument
+    # pointcloud_frame_id (default "drone_centroid"; swarm-nxt passes the drone's name) and must NOT be set in this file:
+    # an entry here wins over the launch argument, and every cloud then carries this value whatever the launch is given
+    # (until 9 Dec 2026 this file set "drone_centroid", a frame the planner's map builder does not know on a drone: it
+    # rejected every cloud and the planner got no map).
     publish_combined_pointcloud: true
     combined_pointcloud_topic: "/depth/pointcloud/combined"
     # Also one cloud per camera on /depth/pointcloud/cam_0 .. cam_3 (only built when someone subscribes)
