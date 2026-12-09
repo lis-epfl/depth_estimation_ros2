@@ -79,8 +79,13 @@ depth_estimation_node:
     # Also one cloud per camera on /depth/pointcloud/cam_0 .. cam_3 (only built when someone subscribes)
     publish_camera_pointclouds: false
     # Keep a point when the network's trust in it (confidence x visibility, 0..1) is at least this. Lower = more points,
-    # more wrong ones; 0.9 is the setting of the flight videos.
-    trust_min: 0.9
+    # more wrong ones; 0.9 is the setting of the flight videos. 0.7 for the swarm since 9 Dec 2026: the three-drone flight of
+    # 8 Dec replayed through the planner's map builder (10 points per voxel) at 0.5 .. 0.9. Against 0.9, the map at 0.7 shows
+    # 126 % of the structure the 0.9 map confirms (145 % beyond 4 m), with 22 persistent voxels per map that the 0.9 map
+    # never confirms; 0.5 shows 133 % with 76 of those, 0.8 119 % with 5. Below 0.9 the other drones are in the cloud (4
+    # points per view at 0.9, 44 at 0.7, 85 at 0.5): the map builder has to cut them out, which its sphere around each
+    # drone's /tf position does (0.35 m: a false voxel next to a drone in 0.06 % of the views at 0.7, 0.16 % at 0.5).
+    trust_min: 0.7
     # Range limits in metres from the camera, and the pixel step (1 = every pixel, 2 = every second in both directions).
     range_min: 0.3
     range_max: 40.0

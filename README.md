@@ -179,7 +179,7 @@ x to the right and y down, and the cone in which the node measures depth (110° 
 | `pointcloud_frame_id` | `drone_centroid` | frame of the clouds |
 | `publish_combined_pointcloud`, `combined_pointcloud_topic` | `true`, `/depth/pointcloud/combined` | |
 | `publish_camera_pointclouds` | `false` | per-camera clouds (built only when subscribed) |
-| `trust_min` | `0.9` | keep a point when its trust (confidence × visibility, 0..1) is at least this |
+| `trust_min` | `0.9` (`0.7` in `depth_omninxt_params.yaml`) | keep a point when its trust (confidence × visibility, 0..1) is at least this |
 | `range_min`, `range_max` | `0.3`, `40.0` | metres from the camera |
 | `point_stride` | `1` | every n-th window pixel in both directions |
 | `keep_filled_pixels` | `false` | also publish pixels filled from a neighbour (no trust value) |
@@ -191,6 +191,12 @@ x to the right and y down, and the cone in which the node measures depth (110° 
 the reported field of view as free. On the synthetic check sets (see below) the cloud keeps 94 % of the measured pixels at
 0.9 and 98 % at 0.5; of the kept points 2.0 % / 2.3 % are off by more than 10 %. The flight videos and the
 Foxglove bags of this project use 0.9.
+
+The swarm configuration (`depth_omninxt_params.yaml`) uses 0.7 since 2026-12-09. A three-drone flight was replayed through
+the planner's map builder (10 points per voxel) at 0.5 to 0.9: against 0.9, the map at 0.7 shows 126 % of the structure the
+0.9 map confirms (145 % beyond 4 m) with 22 persistent voxels per map that the 0.9 map never confirms; 0.5 shows 133 % with
+76 of those, 0.8 shows 119 % with 5. Below 0.9 the other drones of a swarm appear in the cloud (4 points per view at 0.9,
+44 at 0.7, 85 at 0.5), so the map builder has to cut them out around the positions the drones send each other.
 
 ## Performance
 
