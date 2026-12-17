@@ -104,5 +104,5 @@ depth_estimation_node:
     # JPEG picture of the four depth windows on /depth/debug_grid/compressed (every debug_grid_every-th set, only when subscribed)
     debug_grid: false
     debug_grid_every: 3
-    # Print rate, timing and latency every 5 s
-    verbose: false
+    # Print rate, timing and latency every 5 s (one log line; the fleet's postflight analysis, swarm-nxt analyze_logs.py, reads it)
+    verbose: true
