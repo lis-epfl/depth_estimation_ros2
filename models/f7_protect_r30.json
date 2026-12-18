@@ -1,0 +1,25 @@
+{
+ "file": "f7_protect_r30.fpd",
+ "md5": "06f84307b41ef6f6c20a94e592f436d3",
+ "bytes": 10596,
+ "checkpoint": "round 30 detector training run R30D_b, variant c8, det_003000.pt (target: a thin structure of the truth within 2 px; on F7 R19_final2 outputs)",
+ "checkpoint_meta": {
+  "tag": "R30D_b",
+  "variant": "c8",
+  "step": 3000,
+  "D": 2,
+  "pos_weight": 4.0
+ },
+ "format": "FPD1 version 1",
+ "channels": 8,
+ "inputs": 12,
+ "dilations": [1, 2, 4, 1],
+ "weights": 2633,
+ "threshold": 0.10,
+ "deg": 0.3,
+ "prot": 0.65,
+ "window": [5, 9],
+ "wide_window": 15,
+ "for": "the refinement stage's rule (first pass) of refine_model f7_refine_r28_xsm65_p1.frf (mode refine with protect_model, and mode refine4)",
+ "license": "CC BY-NC 4.0 (MODEL_LICENSE.md)"
+}

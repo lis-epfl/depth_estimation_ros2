@@ -43,6 +43,12 @@ int sph_warp(void* h, const void* disp, const void* vl, void* dr, void* wr, void
 // 2 filled), tr [4,H,WIN] fp32 (trust). blend != 0: weighted merge of the two runs; fill_r: coverage fill radius (0 = off).
 int sph_fuse2(void* h, const void* disp, const void* dr, const void* vl, const void* vr, const void* wr, const void* occ,
               const void* conf, void* q, void* ok, void* tr, int blend, int fill_r, void* stream);
+// Round 34 (refinement 4): sph_fuse2's blend rule (blend 1) with the same-surface bilinear run value of round 32's "seg+peak" lookup
+// (src/sph_fused.cu sph_fuse_seg_kernel; ratio 1.1); needs wr, occ and conf.
+// rho_ws: a device workspace of sph_fuse_seg_bytes(h) bytes (the runs' inverse range maps and flags).
+int sph_fuse_seg(void* h, const void* disp, const void* dr, const void* vl, const void* vr, const void* wr, const void* occ, const void* conf,
+                 void* q, void* ok, void* tr, float ratio, int fill_r, void* rho_ws, void* stream);
+size_t sph_fuse_seg_bytes(void* h);
 
 #ifdef __cplusplus
 }

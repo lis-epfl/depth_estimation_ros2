@@ -1,0 +1,18 @@
+{
+ "file": "f7_side_r33.fsc",
+ "md5": "8a5ba4aeed7bfc01edd9a2ea2ad56b82",
+ "bytes": 12356,
+ "checkpoint": "round 33 side-classifier training run R33LS2_a, net_003000.pt (3 classes at F7's up-head: background side, foreground side, soft mix; inputs with the refinement stage's encoder cues)",
+ "format": "FSC1 version 1",
+ "inputs": 55,
+ "hidden": [32, 32],
+ "outputs": 3,
+ "weights": 3057,
+ "gate": {"ratio": 1.5, "diff": 1.0, "live": 0.001},
+ "wide_gate_ratio": 1.3,
+ "margin": [0.4, 0.4, 0.4],
+ "veto": {"threshold": 0.5, "radius_nearer": 8, "radius_farther": 0, "soft_nearer_margin": 0.85},
+ "mask_threshold": 0.15,
+ "for": "depth mode refine4, with the refinement stage f7_refine_r28_xsm65_p1.frf (its encoder checksum is in the file) and the protection detector f7_protect_r30.fpd",
+ "license": "CC BY-NC 4.0 (MODEL_LICENSE.md)"
+}

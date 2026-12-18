@@ -176,6 +176,8 @@
 // package build (CMakeLists.txt) does NOT: it reads none of them and behaves as with the variables unset (the default kernels, block
 // counts and blocks-per-SM caps). The macro changes host code only: every kernel has the same machine code with and without it.
 // FRF_SMOOTH_GENERIC for a file without a lattice is the package's switch from before round 26: read in every build, as it was.
+// FRF_SMOOTH_FAST1 (round 29) is read in every build too: set, value smoothing (smt < 0) with the 5x9 rule runs the round-23 fast
+// kernel frf_smooth_fast_kernel instead of frf_smooth_vs_kernel (same outputs, bit for bit; a regression switch).
 #ifdef FRF_LATTICE_TU                          // this compilation is src/fine_refine_lat.cu
 #define FRF_UNIT_MAIN 0
 #define FRF_UNIT_LAT (FRF_LATTICE == 2)
@@ -274,6 +276,9 @@ struct FrfDev {                 // kernel parameters (by value)
                                  // ROW-LATTICE S2D HEAD (FineRefine13): the same for its two head kernels, with (ly, lx) = (ry, sx),
                                  // Hc x Wc = H / ry x W / sx, but z ROW-COMPACT [runs, Hc, W, 24] (written by the block (ry, 1)
                                  // feature kernel, which gets a copy of this struct with lx = 1, Wc = W); flag / corr dense
+  const uint8_t* pmask;          // round 30: the PROTECTION MASK [runs, H, W] (frf_set_protect / frf_share_protect): the smoothing kernels
+                                 // without a lattice drop a negative average only where the rule's tests hold and pmask[q] != 0; null =
+                                 // every pixel (the rule as before). (appended last)
 };
 
 // weight blocks in the kernels' layouts (B operands as per-lane mma fragments: a k16 fragment = 32 lanes x 2 x u32, k8 = 32 x u32)
@@ -2814,17 +2819,22 @@ __global__ void __launch_bounds__(kSX * kSY) frf_smooth_kernel(const FrfDev p) {
     p.dout[q] = p.disp[q];
     return;
   }
-  const float di = sD[cy][cx], lim = p.smt * fmaxf(di, 1e-3f), den = 2.f * p.sms * p.sms;
+  // R27 E-EDGE0b (design_r27 NOTES 20b): smt < 0 = VALUE smoothing guided by the corrected map (v = d0 + c averaged over the taps with
+  // |v_j - v_i| <= |smt| max(v_i, 1e-3); correction = v_s - d0); smt > 0: the deployed correction smoothing, unchanged operations.
+  const bool vs = p.smt < 0.f;
+  const float di = sD[cy][cx], gi = vs ? di + sC[cy][cx] : di, lim = fabsf(p.smt) * fmaxf(gi, 1e-3f), den = 2.f * p.sms * p.sms;
   float sw = 0.f, swc = 0.f;
   for (int dy = -p.smr; dy <= p.smr; ++dy)
     for (int dx = -p.smr; dx <= p.smr; ++dx) {
       const float cj = sC[cy + dy][cx + dx];
-      if (isnan(cj) || !(fabsf(sD[cy + dy][cx + dx] - di) <= lim)) continue;
+      const float gj = vs ? sD[cy + dy][cx + dx] + cj : sD[cy + dy][cx + dx];
+      if (isnan(cj) || !(fabsf(gj - gi) <= lim)) continue;
       const float g = expf(-static_cast<float>(dy * dy + dx * dx) / den);
       sw += g;
-      swc += g * cj;
+      swc += g * (vs ? gj : cj);
     }
   float cs = swc / fmaxf(sw, 1e-12f);
+  if (vs) cs -= di;
   if (p.deg > 0.f && cs < 0.f) {
     float mx = -INFINITY, mn = INFINITY;
     const int ry = p.dky / 2, rx = p.dkx / 2;
@@ -2835,7 +2845,8 @@ __global__ void __launch_bounds__(kSX * kSY) frf_smooth_kernel(const FrfDev p) {
         mx = fmaxf(mx, v);
         mn = fminf(mn, v);
       }
-    if (mx - mn > p.deg * fmaxf(mx, 1e-3f) && (p.prot >= 1.f || di >= mx - __fmul_rn(p.prot, mx - mn))) cs = 0.f;
+    if (mx - mn > p.deg * fmaxf(mx, 1e-3f) && (p.prot >= 1.f || di >= mx - __fmul_rn(p.prot, mx - mn)) &&
+        (p.pmask == nullptr || p.pmask[q] != 0)) cs = 0.f;
   }
   p.dout[q] = fmaxf(di + cs, 0.f);
 }
@@ -2900,18 +2911,21 @@ __global__ void __launch_bounds__(kSX * kSY) frf_smooth_fast_kernel(const FrfDev
     p.dout[q] = p.disp[q];
     return;
   }
-  const float di = sD[cy][cx], lim = p.smt * fmaxf(di, 1e-3f);
+  const bool vs = p.smt < 0.f;                                 // R27 E-EDGE0b: smt < 0 = value smoothing (see frf_smooth_kernel)
+  const float di = sD[cy][cx], gi = vs ? di + sC[cy][cx] : di, lim = fabsf(p.smt) * fmaxf(gi, 1e-3f);
   float sw = 0.f, swc = 0.f;
 #pragma unroll
   for (int dy = -SR; dy <= SR; ++dy)
 #pragma unroll
     for (int dx = -SR; dx <= SR; ++dx) {
-      const bool use = sM[cy + dy][cx + dx] && fabsf(sD[cy + dy][cx + dx] - di) <= lim;
+      const float cj = sC[cy + dy][cx + dx], gj = vs ? sD[cy + dy][cx + dx] + cj : sD[cy + dy][cx + dx];
+      const bool use = sM[cy + dy][cx + dx] && fabsf(gj - gi) <= lim;
       const float g = use ? sG[dy + SR][dx + SR] : 0.f;
       sw += g;
-      swc += g * sC[cy + dy][cx + dx];
+      swc += g * (vs ? gj : cj);
     }
   float cs = swc / fmaxf(sw, 1e-12f);
+  if (vs) cs -= di;
   if (DY > 0 && p.deg > 0.f && cs < 0.f) {
     float mx = -INFINITY, mn = INFINITY;
 #pragma unroll
@@ -2919,7 +2933,91 @@ __global__ void __launch_bounds__(kSX * kSY) frf_smooth_fast_kernel(const FrfDev
       mx = fmaxf(mx, sMx[threadIdx.y + HY + dy][threadIdx.x]);
       mn = fminf(mn, sMn[threadIdx.y + HY + dy][threadIdx.x]);
     }
-    if (mx - mn > p.deg * fmaxf(mx, 1e-3f) && (p.prot >= 1.f || di >= mx - __fmul_rn(p.prot, mx - mn))) cs = 0.f;
+    if (mx - mn > p.deg * fmaxf(mx, 1e-3f) && (p.prot >= 1.f || di >= mx - __fmul_rn(p.prot, mx - mn)) &&
+        (p.pmask == nullptr || p.pmask[q] != 0)) cs = 0.f;
+  }
+  p.dout[q] = fmaxf(di + cs, 0.f);
+}
+
+// Round 29 E-SM: frf_smooth_fast_kernel for VALUE smoothing (smt < 0) with the window rule (deg > 0, DY x DX), with fewer shared-memory
+// loads per tap. One float per tile pixel holds the tap value v = d0 + c on refined pixels and NaN elsewhere (not refined / outside), so
+// a tap is one load and the NaN fails the range test (|v_j - v_i| <= lim) as the refined mask did; d0 is kept with NaN outside the image
+// for the window max / min (fmaxf / fminf return the other operand for a NaN = the in-image test). The centre's refined flag is read
+// from global memory. Same floating-point operations and the same order of the weighted sums as frf_smooth_fast_kernel: an unused tap
+// adds g = 0 to sw and g * 0 instead of g * v_j (= +-0) to swc, which leaves swc unchanged (swc starts at +0 and never becomes -0:
+// sums of normal products). Bit-identical outputs (round 29: against frf_smooth_fast_kernel on the desktop, DEV frames and random
+// edge cases with NaN / +-inf / negative / huge / denormal / -0.0 disparities and invalid masks; on the Orin, the stage outputs).
+template <int SR, int DY, int DX>
+__global__ void __launch_bounds__(kSX * kSY) frf_smooth_vs_kernel(const FrfDev p) {
+  static_assert(DY > 0 && DX > 0, "frf_smooth_vs_kernel: the window rule is part of this form");
+  constexpr int HY = SR > DY / 2 ? SR : DY / 2, HX = SR > DX / 2 ? SR : DX / 2;
+  constexpr int TH = kSY + 2 * HY, TW = kSX + 2 * HX;
+  __shared__ float sV[TH][TW];                                 // v = d0 + c on refined pixels, NaN elsewhere
+  __shared__ float sD[TH][TW];                                 // d0 in the image (0 for a non-finite disp), NaN outside
+  __shared__ float sMx[TH][kSX], sMn[TH][kSX];                 // row max / min over DX
+  __shared__ float sG[2 * SR + 1][2 * SR + 1];
+  const int H = p.H, W = p.W, run = blockIdx.z, x0 = blockIdx.x * kSX, y0 = blockIdx.y * kSY;
+  const int tid = threadIdx.y * kSX + threadIdx.x;
+  const size_t base = static_cast<size_t>(run) * H * W;
+  const float qnan = __int_as_float(0x7fc00000);
+  if (tid < (2 * SR + 1) * (2 * SR + 1)) {
+    const int dy = tid / (2 * SR + 1) - SR, dx = tid % (2 * SR + 1) - SR;
+    sG[dy + SR][dx + SR] = expf(-static_cast<float>(dy * dy + dx * dx) / (2.f * p.sms * p.sms));
+  }
+  for (int i = tid; i < TW * TH; i += kSX * kSY) {
+    const int ty = i / TW, tx = i - ty * TW, y = y0 - HY + ty, x = x0 - HX + tx;
+    float dv = qnan, vv = qnan;
+    if (y >= 0 && y < H && x >= 0 && x < W) {
+      const size_t q = base + static_cast<size_t>(y) * W + x;
+      const float d = p.disp[q];
+      dv = isfinite(d) ? d : 0.f;
+      if (p.flag[q]) vv = dv + p.corr[q];
+    }
+    sD[ty][tx] = dv; sV[ty][tx] = vv;
+  }
+  __syncthreads();
+  for (int i = tid; i < TH * kSX; i += kSX * kSY) {            // row pass of the window max / min (NaN = outside: skipped)
+    const int ty = i / kSX, tx = i - ty * kSX;
+    float mx = -INFINITY, mn = INFINITY;
+#pragma unroll
+    for (int dx = -DX / 2; dx <= DX / 2; ++dx) {
+      const float v = sD[ty][tx + HX + dx];
+      mx = fmaxf(mx, v); mn = fminf(mn, v);
+    }
+    sMx[ty][tx] = mx; sMn[ty][tx] = mn;
+  }
+  __syncthreads();
+  const int x = x0 + threadIdx.x, y = y0 + threadIdx.y;
+  if (x >= W || y >= H) return;
+  const size_t q = base + static_cast<size_t>(y) * W + x;
+  if (!p.flag[q]) {
+    p.dout[q] = p.disp[q];
+    return;
+  }
+  const int cy = threadIdx.y + HY, cx = threadIdx.x + HX;
+  const float di = sD[cy][cx], gi = sV[cy][cx], lim = fabsf(p.smt) * fmaxf(gi, 1e-3f);
+  float sw = 0.f, swc = 0.f;
+#pragma unroll
+  for (int dy = -SR; dy <= SR; ++dy)
+#pragma unroll
+    for (int dx = -SR; dx <= SR; ++dx) {
+      const float gj = sV[cy + dy][cx + dx];
+      const bool use = fabsf(gj - gi) <= lim;
+      const float g = use ? sG[dy + SR][dx + SR] : 0.f;
+      sw += g;
+      swc += g * (use ? gj : 0.f);
+    }
+  float cs = swc / fmaxf(sw, 1e-12f);
+  cs -= di;
+  if (p.deg > 0.f && cs < 0.f) {
+    float mx = -INFINITY, mn = INFINITY;
+#pragma unroll
+    for (int dy = -DY / 2; dy <= DY / 2; ++dy) {
+      mx = fmaxf(mx, sMx[threadIdx.y + HY + dy][threadIdx.x]);
+      mn = fminf(mn, sMn[threadIdx.y + HY + dy][threadIdx.x]);
+    }
+    if (mx - mn > p.deg * fmaxf(mx, 1e-3f) && (p.prot >= 1.f || di >= mx - __fmul_rn(p.prot, mx - mn)) &&
+        (p.pmask == nullptr || p.pmask[q] != 0)) cs = 0.f;
   }
   p.dout[q] = fmaxf(di + cs, 0.f);
 }
@@ -3190,8 +3288,11 @@ int ParseBlob(const void* blob, size_t bytes, Blob* b) {
   float fv[24];
   memcpy(iv, c + 8, sizeof iv);
   memcpy(fv, c + 8 + sizeof iv, sizeof fv);
-  if (iv[0] != 1 && iv[0] != 2 && iv[0] != 3 && iv[0] != 4)
-    return Fail("weights file version " + std::to_string(iv[0]) + " (this build reads versions 1, 2, 3 and 4)");
+  if (iv[0] < 1 || iv[0] > 5)
+    return Fail("weights file version " + std::to_string(iv[0]) + " (this build reads versions 1 to 5)");
+  // Version 5 (round 27) = the version-4 layout with VALUE smoothing (header float 5 = smt < 0: the corrected map d0 + c is averaged over
+  // the taps with |v_j - v_i| <= |smt| max(v_i, 1e-3)); builds before round 27 refuse it (they would run a negative smt as the correction
+  // smoothing with no taps, i.e. no refinement), and this build refuses smt < 0 in versions 1..4.
   // Version 4 (round 26) = the version-3 layout with the lattice in the extension: float 1 = ly, float 2 = lx (0 or 1 = none, else 2
   // or 4) = the NET lattice; float 3 = cy, float 4 = cx = the CORRECTION lattice (0 = the net lattice; else ly or 2 ly, lx or 2 lx, at
   // most 4). Read first: a lattice allows the smoothing radius 4.
@@ -3199,8 +3300,8 @@ int ParseBlob(const void* blob, size_t bytes, Blob* b) {
   b->blk = false;
   b->sy = b->sx = 1;
   b->hsx = 1;
-  if (iv[0] == 4) {
-    if (bytes < kHeader + kExt3) return Fail("version-4 weights file too small for its header extension");
+  if (iv[0] == 4 || iv[0] == 5) {
+    if (bytes < kHeader + kExt3) return Fail("version-4 / 5 weights file too small for its header extension");
     float ext[8];
     memcpy(ext, c + kHeader, sizeof ext);
     for (int i = 1; i <= 2; ++i)
@@ -3269,6 +3370,8 @@ int ParseBlob(const void* blob, size_t bytes, Blob* b) {
   b->grey = iv[1]; b->C = iv[2]; b->K = iv[3]; b->J = iv[4]; b->head = iv[5]; b->dwk = iv[6]; b->mid = iv[7]; b->gky = iv[8]; b->gkx = iv[9];
   b->span = fv[0]; b->amp = fv[1]; b->eps = fv[2]; b->geg = fv[3];
   b->smr = iv[11]; b->dky = iv[12]; b->dkx = iv[13]; b->sms = fv[4]; b->smt = fv[5]; b->deg = fv[6];   // zeros (older files): smoothing off
+  if (iv[0] == 5 && !(b->smt < 0.f && b->smr > 0)) return Fail("version 5 = value smoothing: needs smt < 0 (header float 5) and r > 0");
+  if (iv[0] != 5 && b->smt < 0.f) return Fail("value smoothing (smt < 0, header float 5) needs a version-5 weights file");
   if (b->smr < 0 || b->smr > (lat ? kSmrLat : 3) || (b->smr > 0 && !(b->sms > 0.f)) ||
       (b->smr > 0 && b->deg > 0.f && (b->dky < 1 || b->dkx < 1 || b->dky % 2 == 0 || b->dkx % 2 == 0 || b->dky > 15 || b->dkx > 15)))
     return Fail(lat ? "smoothing: r 0..4 (lattice mode), sigma > 0, no-decrease window odd <= 15"
@@ -3322,7 +3425,7 @@ int ParseBlob(const void* blob, size_t bytes, Blob* b) {
   // [2 ry sx][midb] + [2 ry sx] (block pixel k = iy sx + ix). Needs the ctx2 form mid 16 or 32 / midb 32 (hdil 1, no third layer), no
   // aggregated cues, K + ry - 1 <= 16, the smoothing on (smr 1..3) and the edge guard off. Builds before this one admit float 5 = 0, 1
   // or 2 only and refuse such a file.
-  if ((iv[0] == 3 || iv[0] == 4) && form != 0 && (b->head != 3 || (form >> 16) != 0))
+  if ((iv[0] == 3 || iv[0] == 4 || iv[0] == 5) && form != 0 && (b->head != 3 || (form >> 16) != 0))
     return Fail("a version-" + std::to_string(iv[0]) + " form word (header int 15) needs a ctx2 head (header int 5 = 3) and bits 16..31 = 0");
   b->version = iv[0];
   b->form2 = form != 0;
@@ -3345,7 +3448,7 @@ int ParseBlob(const void* blob, size_t bytes, Blob* b) {
     b->prot = ext[0];
     woff += kExt3;
   }
-  if (iv[0] == 4) {                                                          // (size and lattice steps checked above)
+  if (iv[0] == 4 || iv[0] == 5) {                                           // (size and lattice steps checked above)
     float ext[8];
     memcpy(ext, c + kHeader, sizeof ext);
     if (!(ext[0] > 0.f && ext[0] <= 1.f)) return Fail("version 4: the protection fraction (extension float 0) must be in (0, 1]");
@@ -4087,6 +4190,564 @@ KernC PickC(const Blob& b) {
   return MakeC<0>();
 }
 
+// --------------------------------------------------------------------------------- round 30: protection-mask detector --
+// Round 30 (work/design_r30/learn/thin_det30.py Det with C = 8; weights file .fpd from scripts/export_protect.py; frf_set_protect): a
+// small net predicts where the no-decrease rule has to keep protecting (thin structures). With a detector set, the smoothing kernels
+// drop a negative average only where the rule's tests hold AND the mask is set (pmask[q] != 0); pmask null = everywhere (as before).
+// Inputs per run-grid pixel (d0 = disp where finite and > 0, at least 1e-3, else 0; window max / min over the image part only):
+//   d0 / max(mx, 1e-3), mn / max(mx, 1e-3), d0 / max(mxw, 1e-3), log(max(d0, 0.05)) / 3, cand, conf, occ, vl, then the 2 x 2 space-to-
+//   depth of the grey fine left image (mean of the 3 colours of lr; channel 2 iy + ix). mx / mn = max / min of d0 over 5 x 9 (rows x
+//   columns), mxw = max over 15 x 15; cand = mx - mn > 0.3 max(mx, 1e-3) and d0 >= mx - 0.65 (mx - mn) and vl and d0 > 0 (the rule's
+//   edge and protection tests with deg 0.3 / prot 0.65 on d0).
+// Net: 3x3 (12 -> 8), ReLU, 3x3 dilation 2 (8 -> 8), ReLU, 3x3 dilation 4, ReLU, 3x3, ReLU, 1x1 (8 -> 1), zero padding at the grid border
+// for every 3x3 layer; mask = logit > log(thr / (1 - thr)) (= sigmoid(logit) > thr).
+// v2 (round 30): early tile test before the feature stage, batched loads, register row passes (see the kernel); same mask as v1.
+// v3 (round 30): the tile test as a separate light kernel + persistent blocks over the listed tiles (frf_det_test_kernel).
+// frf_det_kernel: one block per kDTY x kDTX output tile of a run (grid (W / kDTX, H / kDTY, runs)), 256 threads. The 12 inputs on the
+// tile + an 8-pixel halo (the net's receptive-field radius) into shared memory (fp16; plane 0 = inputs 0..7, plane 1 = the 4 grey inputs
+// and 4 zeros; 0 outside the grid), then each layer's output on the tile + its remaining halo (7, 5, 1, 0) on the tensor cores
+// (mma.sync m16n8k16, fp16 operands by ldmatrix from shared memory, fp32 accumulation starting at the bias; B fragments in registers;
+// an m tile = 16 consecutive pixels of the layer's region in row order; layer 1: one tap per k16 chunk, the two planes = k 0..7 / 8..15;
+// layers 2..4: taps 2c and 2c + 1 per chunk, tap 9 = zero weights), ReLU, fp16 into shared memory (0 outside the grid); the last
+// layer's result in fp32 through the 1x1 output layer (quad sums) -> pmask. A tile without a rule candidate skips the net and writes 1
+// (= the full rule; the smoothing reads the mask only where the rule's tests hold, i.e. at candidates, so the value is not read there).
+constexpr int kDTY = 16, kDTX = 32, kDT = 256;                            // output tile, threads
+constexpr int kDH0 = 8, kDH1 = 7, kDH2 = 5, kDH3 = 1;                     // halo of the inputs, after layers 1, 2, 3 (layer 4: 0)
+constexpr int kDHD = kDH0 + 7;                                            // halo of d0 (the 15 x 15 window)
+template <int HL>
+struct DReg {                                                             // a layer's region: the tile + HL pixels on every side
+  static constexpr int R = kDTY + 2 * HL, C = kDTX + 2 * HL, N = R * C;
+};
+constexpr int kDPlane = DReg<kDH0>::N * 16;                               // bytes of one 8-channel fp16 plane of the input region
+constexpr int kDDP = 65;                                                  // pitch (floats) of the d0 region: 64 columns x0 - 16 .. x0 + 47
+constexpr int kDRP = DReg<kDH0>::C + 1;                                   // pitch of the row-pass buffers (48 columns + 1: no bank conflicts)
+constexpr int kAP = 41, kAXP = 33;                                        // early tile test: d0 window 20 x 40, its row pass 20 x 32 (pitches)
+constexpr int kDR9 = DReg<kDH0>::R + 4;                                   // rows of the 5 x 9 row pass (input rows +- 2)
+constexpr int kDR15 = kDTY + 2 * kDHD;                                    // rows of the 15 x 15 row pass = rows of the d0 region
+constexpr int kDStage = (2 * kDR9 + kDR15) * kDRP * 4;                    // row-pass buffers (fp32)
+constexpr int kDA1 = DReg<kDH1>::N * 16;                                  // layer 1's output (one plane)
+constexpr int kDSmemB = kDStage > kDA1 ? kDStage : kDA1;
+constexpr int kDSmem = 2 * kDPlane + kDSmemB;                             // dynamic shared memory per block
+static_assert(kDR15 * kDDP * 4 <= kDPlane, "the d0 region lives in the input region's plane 1 until the grey inputs");
+static_assert((20 * kAP + 40 * kAXP) * 4 <= kDSmemB, "the early tile test's buffers fit the row-pass space");
+static_assert(DReg<kDH2>::N * 16 <= 2 * kDPlane && DReg<kDH3>::N * 16 <= kDSmemB, "layer outputs 2 / 3 reuse the buffers");
+static_assert(DReg<4>::N * 16 <= kDSmemB && DReg<2>::N * 16 <= 2 * kDPlane && DReg<1>::N * 16 <= kDSmemB, "dilations 4 / 2 / 1 / 1 fit too");
+static_assert(DReg<0>::N % 16 == 0, "the output tile is a whole number of m tiles");
+
+struct DetW {                    // device weights of the detector (frf_set_protect): B fragments per lane, then fp32 values
+  uint2 f1[9][32];               // layer 1, chunk = tap: k 0..7 = inputs 0..7, k 8..11 = inputs 8..11, k 12..15 = 0
+  uint2 f2[5][32], f3[5][32], f4[5][32];   // layers 2..4, chunk c = taps 2c (k 0..7) and 2c + 1 (k 8..15; tap 9: zero weights)
+  float b[4][8];                 // biases of layers 1..4
+  float wo[8];                   // output layer (8 -> 1)
+  float bo, thr;                 // its bias; the logit threshold log(thr / (1 - thr))
+  float thr2;                    // round 34: the second logit threshold of the dense two-mask run (frf_protect_external; else = thr)
+};
+
+__device__ __forceinline__ void det_ldsm4(uint32_t* r, uint32_t s) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+
+// One 3x3 layer: output region (halo HO) from the input region (halo HI) at dilation DL; NCH = 9 (layer 1: tap per chunk, planes 0 / 1)
+// or 5 (taps 2c / 2c + 1 of plane 0). Two m tiles per step (warp, warp + 8, then + 16 ...). LAST: + the output layer -> pmask.
+template <int HI, int HO, int DL, int NCH, bool LAST, int OM = 0>      // OM 1 (round 34): two masks, bit 0 = logit > thr, bit 1 = > thr2
+__device__ __forceinline__ void det_layer(uint32_t sin, unsigned char* out, const uint2 (&bf)[NCH], float b0, float b1, const DetW* wt,
+                                          int y0, int x0, int H, int W, uint8_t* pm, size_t base, int warp, int lane) {
+  using RI = DReg<HI>;
+  using RO = DReg<HO>;
+  const int g = lane >> 2, t = lane & 3, mat = lane >> 3, rr = lane & 7;
+  constexpr int MT = (RO::N + 15) / 16;                                  // m tiles of 16 pixels of the output region
+  float w0 = 0.f, w1 = 0.f, bo = 0.f, thr = 0.f, thr2 = 0.f;
+  if (LAST) { w0 = wt->wo[2 * t]; w1 = wt->wo[2 * t + 1]; bo = wt->bo; thr = wt->thr; }
+  if (LAST && OM) thr2 = wt->thr2;
+  for (int m0 = warp; m0 < MT; m0 += 16) {
+    const int nm = m0 + 8 < MT ? 2 : 1;
+    uint32_t cad[2];                                                      // this lane's ldmatrix row: its pixel's centre tap
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      int j = 16 * (m0 + 8 * i) + rr + 8 * (mat & 1);
+      j = j < RO::N ? j : RO::N - 1;                                      // (beyond the region: the last pixel again, not stored)
+      const int jy = j / RO::C, jx = j - jy * RO::C;
+      cad[i] = sin + static_cast<uint32_t>(((jy + HI - HO) * RI::C + jx + HI - HO) * 16);
+    }
+    float acc[2][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) { acc[i][0] = b0; acc[i][1] = b1; acc[i][2] = b0; acc[i][3] = b1; }
+#pragma unroll
+    for (int c = 0; c < NCH; ++c) {
+      int tap, plane;
+      if (NCH == 9) { tap = c; plane = mat >> 1; }
+      else { tap = 2 * c + (mat >> 1); tap = tap > 8 ? 8 : tap; plane = 0; }
+      const int off = plane * kDPlane + ((tap / 3 - 1) * DL * RI::C + (tap % 3 - 1) * DL) * 16;
+      uint32_t a[2][4];
+      det_ldsm4(a[0], cad[0] + off);
+      if (nm == 2) det_ldsm4(a[1], cad[1] + off);
+      mma16(acc[0], a[0], bf[c]);
+      if (nm == 2) mma16(acc[1], a[1], bf[c]);
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      if (i >= nm) break;
+      const int mt = m0 + 8 * i;
+      if (LAST) {                                                         // the output layer: pixel 16 mt + g (+ 8), channels 2t, 2t + 1
+        float s0 = fmaxf(acc[i][0], 0.f) * w0 + fmaxf(acc[i][1], 0.f) * w1;
+        float s1 = fmaxf(acc[i][2], 0.f) * w0 + fmaxf(acc[i][3], 0.f) * w1;
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+        if (t < 2) {
+          const int jo = 16 * mt + g + 8 * t, oy = jo / kDTX, ox = jo - oy * kDTX, y = y0 + oy, x = x0 + ox;
+          if (OM == 0) {
+            if (y < H && x < W) pm[base + static_cast<size_t>(y) * W + x] = ((t ? s1 : s0) + bo <= thr) ? 0 : 1;   // NaN: 1
+          } else if (y < H && x < W) {
+            const float v = (t ? s1 : s0) + bo;
+            pm[base + static_cast<size_t>(y) * W + x] = static_cast<uint8_t>((v <= thr ? 0 : 1) | (v <= thr2 ? 0 : 2));   // NaN: 3
+          }
+        }
+      } else {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int jo = 16 * mt + g + 8 * h;
+          if (jo < RO::N) {
+            const int oy = jo / RO::C, ox = jo - oy * RO::C, y = y0 - HO + oy, x = x0 - HO + ox;
+            const bool in = y >= 0 && y < H && x >= 0 && x < W;
+            const float v0 = in ? fmaxf(acc[i][2 * h], 0.f) : 0.f, v1 = in ? fmaxf(acc[i][2 * h + 1], 0.f) : 0.f;
+            *reinterpret_cast<uint32_t*>(out + jo * 16 + 4 * t) = pack2(v0, v1);
+          }
+        }
+      }
+    }
+  }
+}
+
+// v3 (round 30): the early tile test as its own light kernel (8.6 KB static shared memory: many blocks per SM) that lists the
+// tiles with a candidate (atomic counter, zeroed by frf_run_part) and writes 1 (the full rule) to the mask of the others; frf_det_kernel then runs
+// as persistent blocks (2 per SM) over that list only. Per tile the same code as v2: the same mask.
+__global__ void __launch_bounds__(kDT) frf_det_test_kernel(const FrfDev p, uint8_t* __restrict__ pm, int* __restrict__ cnt, int* __restrict__ list,
+                                                          int vec) {
+  __shared__ float sAs[20 * kAP + 40 * kAXP];
+  const int H = p.H, W = p.W, run = blockIdx.z, x0 = blockIdx.x * kDTX, y0 = blockIdx.y * kDTY, tid = threadIdx.x;
+  const size_t base = static_cast<size_t>(run) * H * W;
+  const float qnan = __int_as_float(0x7fc00000);
+  // ---- A: early tile test. d0 rows y0 - 2 .. y0 + 17, columns x0 - 4 .. x0 + 35 (NaN outside the grid); candidates of the tile's pixels
+  {
+    float* sA = sAs;                                                      // [20][kAP]
+    float* sAx = sA + 20 * kAP;                                           // [20][kAXP] row max over 9 columns
+    float* sAn = sAx + 20 * kAXP;                                         // row min
+    const int ar = tid >> 5, ac = tid & 31;                               // this thread's tile pixels (ar, ac) and (ar + 8, ac)
+    uint8_t vq0 = 0, vq1 = 0;
+    if (y0 + ar < H && x0 + ac < W) vq0 = p.vl[base + static_cast<size_t>(y0 + ar) * W + x0 + ac];
+    if (y0 + ar + 8 < H && x0 + ac < W) vq1 = p.vl[base + static_cast<size_t>(y0 + ar + 8) * W + x0 + ac];
+    if (tid < 200) {
+      const int ty = tid / 10, j = tid - ty * 10, y = y0 - 2 + ty, x = x0 - 4 + 4 * j;
+      float e[4] = {qnan, qnan, qnan, qnan};
+      if (y >= 0 && y < H) {
+        const float* src = p.disp + base + static_cast<size_t>(y) * W;
+        if (vec) {
+          if (x >= 0 && x + 3 < W) {
+            const float4 a = __ldg(reinterpret_cast<const float4*>(src + x));
+            e[0] = (isfinite(a.x) && a.x > 0.f) ? fmaxf(a.x, 1e-3f) : 0.f;
+            e[1] = (isfinite(a.y) && a.y > 0.f) ? fmaxf(a.y, 1e-3f) : 0.f;
+            e[2] = (isfinite(a.z) && a.z > 0.f) ? fmaxf(a.z, 1e-3f) : 0.f;
+            e[3] = (isfinite(a.w) && a.w > 0.f) ? fmaxf(a.w, 1e-3f) : 0.f;
+          }
+        } else {
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            if (x + k >= 0 && x + k < W) {
+              const float d = src[x + k];
+              e[k] = (isfinite(d) && d > 0.f) ? fmaxf(d, 1e-3f) : 0.f;
+            }
+          }
+        }
+      }
+      float* o = sA + ty * kAP + 4 * j;
+      o[0] = e[0]; o[1] = e[1]; o[2] = e[2]; o[3] = e[3];
+    }
+    __syncthreads();
+    if (tid < 80) {                                                       // row r, tile columns 8 s .. 8 s + 7 (window columns c .. c + 8)
+      const int r = tid % 20, s = tid / 20;
+      float v[16];
+#pragma unroll
+      for (int k = 0; k < 16; ++k) v[k] = sA[r * kAP + 8 * s + k];
+#pragma unroll
+      for (int o = 0; o < 8; ++o) {
+        float mx = -INFINITY, mn = INFINITY;
+#pragma unroll
+        for (int k = 0; k < 9; ++k) { mx = fmaxf(mx, v[o + k]); mn = fminf(mn, v[o + k]); }
+        sAx[r * kAXP + 8 * s + o] = mx;
+        sAn[r * kAXP + 8 * s + o] = mn;
+      }
+    }
+    __syncthreads();
+    int any = 0;
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+      const int r = ar + 8 * hh;
+      if (y0 + r < H && x0 + ac < W) {
+        float mx = -INFINITY, mn = INFINITY;
+#pragma unroll
+        for (int k = 0; k < 5; ++k) { mx = fmaxf(mx, sAx[(r + k) * kAXP + ac]); mn = fminf(mn, sAn[(r + k) * kAXP + ac]); }
+        const float d0 = sA[(r + 2) * kAP + ac + 4];
+        const float mxc = fmaxf(mx, 1e-3f);
+        const uint8_t vq = hh ? vq1 : vq0;
+        if ((mx - mn > __fmul_rn(0.3f, mxc)) && (d0 >= mx - __fmul_rn(0.65f, mx - mn)) && vq != 0 && d0 > 0.f) any = 1;
+      }
+    }
+    if (!__syncthreads_or(any)) {                                         // no candidate in the tile: the mask is not read here (the
+      for (int i = tid; i < kDTY * kDTX; i += kDT) {                      // stage's rule = this test, frf_set_protect); 1 = the full rule
+        const int r = i / kDTX, c = i - r * kDTX, y = y0 + r, x = x0 + c;
+        if (y < H && x < W) pm[base + static_cast<size_t>(y) * W + x] = 1;
+      }
+      return;
+    }
+    if (tid == 0) list[atomicAdd(cnt, 1)] = (run * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+  }
+}
+
+// Round 34 (refinement 4): frf_det_test_kernel's tile test, but a tile is also listed where force[tile] != 0 (the side choice marks the
+// tiles its veto window reads; tile index (run * gy + by) * gx + bx, tiles of kDTY x kDTX). Same code otherwise; skipped tiles get 1.
+__global__ void __launch_bounds__(kDT) frf_det_test_or_kernel(const FrfDev p, uint8_t* __restrict__ pm, int* __restrict__ cnt, int* __restrict__ list,
+                                                             int vec, const uint8_t* __restrict__ force) {
+  __shared__ float sAs[20 * kAP + 40 * kAXP];
+  const int H = p.H, W = p.W, run = blockIdx.z, x0 = blockIdx.x * kDTX, y0 = blockIdx.y * kDTY, tid = threadIdx.x;
+  const size_t base = static_cast<size_t>(run) * H * W;
+  const float qnan = __int_as_float(0x7fc00000);
+  // ---- A: early tile test. d0 rows y0 - 2 .. y0 + 17, columns x0 - 4 .. x0 + 35 (NaN outside the grid); candidates of the tile's pixels
+  {
+    float* sA = sAs;                                                      // [20][kAP]
+    float* sAx = sA + 20 * kAP;                                           // [20][kAXP] row max over 9 columns
+    float* sAn = sAx + 20 * kAXP;                                         // row min
+    const int ar = tid >> 5, ac = tid & 31;                               // this thread's tile pixels (ar, ac) and (ar + 8, ac)
+    uint8_t vq0 = 0, vq1 = 0;
+    if (y0 + ar < H && x0 + ac < W) vq0 = p.vl[base + static_cast<size_t>(y0 + ar) * W + x0 + ac];
+    if (y0 + ar + 8 < H && x0 + ac < W) vq1 = p.vl[base + static_cast<size_t>(y0 + ar + 8) * W + x0 + ac];
+    if (tid < 200) {
+      const int ty = tid / 10, j = tid - ty * 10, y = y0 - 2 + ty, x = x0 - 4 + 4 * j;
+      float e[4] = {qnan, qnan, qnan, qnan};
+      if (y >= 0 && y < H) {
+        const float* src = p.disp + base + static_cast<size_t>(y) * W;
+        if (vec) {
+          if (x >= 0 && x + 3 < W) {
+            const float4 a = __ldg(reinterpret_cast<const float4*>(src + x));
+            e[0] = (isfinite(a.x) && a.x > 0.f) ? fmaxf(a.x, 1e-3f) : 0.f;
+            e[1] = (isfinite(a.y) && a.y > 0.f) ? fmaxf(a.y, 1e-3f) : 0.f;
+            e[2] = (isfinite(a.z) && a.z > 0.f) ? fmaxf(a.z, 1e-3f) : 0.f;
+            e[3] = (isfinite(a.w) && a.w > 0.f) ? fmaxf(a.w, 1e-3f) : 0.f;
+          }
+        } else {
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            if (x + k >= 0 && x + k < W) {
+              const float d = src[x + k];
+              e[k] = (isfinite(d) && d > 0.f) ? fmaxf(d, 1e-3f) : 0.f;
+            }
+          }
+        }
+      }
+      float* o = sA + ty * kAP + 4 * j;
+      o[0] = e[0]; o[1] = e[1]; o[2] = e[2]; o[3] = e[3];
+    }
+    __syncthreads();
+    if (tid < 80) {                                                       // row r, tile columns 8 s .. 8 s + 7 (window columns c .. c + 8)
+      const int r = tid % 20, s = tid / 20;
+      float v[16];
+#pragma unroll
+      for (int k = 0; k < 16; ++k) v[k] = sA[r * kAP + 8 * s + k];
+#pragma unroll
+      for (int o = 0; o < 8; ++o) {
+        float mx = -INFINITY, mn = INFINITY;
+#pragma unroll
+        for (int k = 0; k < 9; ++k) { mx = fmaxf(mx, v[o + k]); mn = fminf(mn, v[o + k]); }
+        sAx[r * kAXP + 8 * s + o] = mx;
+        sAn[r * kAXP + 8 * s + o] = mn;
+      }
+    }
+    __syncthreads();
+    int any = 0;
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+      const int r = ar + 8 * hh;
+      if (y0 + r < H && x0 + ac < W) {
+        float mx = -INFINITY, mn = INFINITY;
+#pragma unroll
+        for (int k = 0; k < 5; ++k) { mx = fmaxf(mx, sAx[(r + k) * kAXP + ac]); mn = fminf(mn, sAn[(r + k) * kAXP + ac]); }
+        const float d0 = sA[(r + 2) * kAP + ac + 4];
+        const float mxc = fmaxf(mx, 1e-3f);
+        const uint8_t vq = hh ? vq1 : vq0;
+        if ((mx - mn > __fmul_rn(0.3f, mxc)) && (d0 >= mx - __fmul_rn(0.65f, mx - mn)) && vq != 0 && d0 > 0.f) any = 1;
+      }
+    }
+    if (force[(run * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x]) any = 1;   // round 34: a tile the side choice's veto reads
+    if (!__syncthreads_or(any)) {                                         // no candidate in the tile: the mask is not read here (the
+      for (int i = tid; i < kDTY * kDTX; i += kDT) {                      // stage's rule = this test, frf_set_protect); 1 = the full rule
+        const int r = i / kDTX, c = i - r * kDTX, y = y0 + r, x = x0 + c;
+        if (y < H && x < W) pm[base + static_cast<size_t>(y) * W + x] = 1;
+      }
+      return;
+    }
+    if (tid == 0) list[atomicAdd(cnt, 1)] = (run * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+  }
+}
+
+template <int ARCH, int OM = 0>                                           // ARCH 0: dilations 1 / 2 / 4 / 1 (halos 7 / 5 / 1), 1: 4 / 2 / 1 / 1 (4 / 2 / 1)
+__global__ void __launch_bounds__(kDT, 2) frf_det_kernel(const FrfDev p, const DetW* __restrict__ wt, uint8_t* __restrict__ pm,
+                                                       const int* __restrict__ cnt, const int* __restrict__ list, int gx, int gy, int vec) {
+  // v2's feature stage + net for the tiles listed by frf_det_test_kernel (persistent blocks: tile = list[blockIdx.x + k gridDim.x]).
+  extern __shared__ __align__(16) unsigned char smem[];
+  using F0 = DReg<kDH0>;
+  const int H = p.H, W = p.W;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, t = lane & 3;
+  unsigned char* sIn = smem;                                              // [2 planes][F0::N][8] fp16
+  unsigned char* sB = smem + 2 * kDPlane;                                 // row passes, then layer 1's / layer 3's output
+  float* sD0 = reinterpret_cast<float*>(sIn + kDPlane);                   // [kDR15][kDDP] d0, columns x0 - 16 .. x0 + 47 (plane 1's space)
+  float* sR9x = reinterpret_cast<float*>(sB);                             // [kDR9][kDRP] row max over 9 columns
+  float* sR9n = sR9x + kDR9 * kDRP;                                       // row min over 9 columns
+  float* sR15 = sR9n + kDR9 * kDRP;                                       // [kDR15][kDRP] row max over 15 columns
+  const float qnan = __int_as_float(0x7fc00000);
+  const int n = *cnt;
+  for (int it = blockIdx.x; it < n; it += gridDim.x) {
+  const int tile = list[it], run = tile / (gx * gy), by = (tile / gx) % gy, bx = tile % gx, x0 = bx * kDTX, y0 = by * kDTY;
+  const size_t base = static_cast<size_t>(run) * H * W;
+  __syncthreads();                                                        // the previous tile's last layer still reads sB
+  // ---- B1: d0 on the tile + 15 rows / + 16 and + 15 columns (rows y0 - 15 .. y0 + 30, columns x0 - 16 .. x0 + 47; NaN outside the grid)
+  {
+    float4 v[3];
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+      const int q = tid + kDT * k, ty = q >> 4, j = q & 15, y = y0 - kDHD + ty, x = x0 - 16 + 4 * j;
+      v[k] = make_float4(qnan, qnan, qnan, qnan);
+      if (q < kDR15 * 16 && y >= 0 && y < H) {
+        const float* src = p.disp + base + static_cast<size_t>(y) * W;
+        if (vec) {
+          if (x >= 0 && x + 3 < W) {
+            const float4 a = __ldg(reinterpret_cast<const float4*>(src + x));
+            v[k].x = (isfinite(a.x) && a.x > 0.f) ? fmaxf(a.x, 1e-3f) : 0.f;
+            v[k].y = (isfinite(a.y) && a.y > 0.f) ? fmaxf(a.y, 1e-3f) : 0.f;
+            v[k].z = (isfinite(a.z) && a.z > 0.f) ? fmaxf(a.z, 1e-3f) : 0.f;
+            v[k].w = (isfinite(a.w) && a.w > 0.f) ? fmaxf(a.w, 1e-3f) : 0.f;
+          }
+        } else {
+          float e[4] = {qnan, qnan, qnan, qnan};
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            if (x + i >= 0 && x + i < W) {
+              const float d = src[x + i];
+              e[i] = (isfinite(d) && d > 0.f) ? fmaxf(d, 1e-3f) : 0.f;
+            }
+          }
+          v[k] = make_float4(e[0], e[1], e[2], e[3]);
+        }
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+      const int q = tid + kDT * k;
+      if (q < kDR15 * 16) {
+        float* o = sD0 + (q >> 4) * kDDP + 4 * (q & 15);
+        o[0] = v[k].x; o[1] = v[k].y; o[2] = v[k].z; o[3] = v[k].w;
+      }
+    }
+  }
+  __syncthreads();
+  // ---- B2: row passes over the input region's columns c = 0 .. 47 (x = x0 - 8 + c = d0 column c + 8); 12 columns per thread
+  if (tid < kDR15 * 4) {
+    const int r = tid % kDR15, s = tid / kDR15;                           // consecutive threads: consecutive rows (pitch 65: no conflicts)
+    float v[26];
+#pragma unroll
+    for (int k = 0; k < 26; ++k) v[k] = sD0[r * kDDP + 12 * s + 1 + k];   // d0 columns 12 s + 1 .. 12 s + 26
+#pragma unroll
+    for (int o = 0; o < 12; ++o) {                                        // input column 12 s + o: d0 columns + 1 .. + 15 = v[o .. o + 14]
+      float m15 = -INFINITY;
+#pragma unroll
+      for (int k = 0; k < 15; ++k) m15 = fmaxf(m15, v[o + k]);
+      sR15[r * kDRP + 12 * s + o] = m15;
+    }
+    const int r9 = r - (kDHD - kDH0 - 2);                                 // d0 rows 5 .. 40 = the input rows +- 2
+    if (r9 >= 0 && r9 < kDR9) {
+#pragma unroll
+      for (int o = 0; o < 12; ++o) {                                      // input column +- 4 = v[o + 3 .. o + 11]
+        float mx = -INFINITY, mn = INFINITY;
+#pragma unroll
+        for (int k = 3; k < 12; ++k) { mx = fmaxf(mx, v[o + k]); mn = fminf(mn, v[o + k]); }
+        sR9x[r9 * kDRP + 12 * s + o] = mx;
+        sR9n[r9 * kDRP + 12 * s + o] = mn;
+      }
+    }
+  }
+  __syncthreads();
+  // ---- B3: inputs 0..7 (plane 0); one thread = input column c, rows 8 g .. 8 g + 7 (the global loads first)
+  if (tid < F0::C * 4) {
+    const int c = tid % F0::C, g = tid / F0::C, r0 = 8 * g, x = x0 - kDH0 + c;
+    uint8_t vq[8];
+    float cf[8], oc[8];
+#pragma unroll
+    for (int o = 0; o < 8; ++o) {
+      const int y = y0 - kDH0 + r0 + o;
+      vq[o] = 0; cf[o] = 0.f; oc[o] = 0.f;
+      if (y >= 0 && y < H && x >= 0 && x < W) {
+        const size_t q = base + static_cast<size_t>(y) * W + x;
+        vq[o] = p.vl[q]; cf[o] = p.conf[q]; oc[o] = p.occ[q];
+      }
+    }
+    float r9x[12], r9n[12], r15[22];
+#pragma unroll
+    for (int k = 0; k < 12; ++k) { r9x[k] = sR9x[(r0 + k) * kDRP + c]; r9n[k] = sR9n[(r0 + k) * kDRP + c]; }
+#pragma unroll
+    for (int k = 0; k < 22; ++k) r15[k] = sR15[(r0 + k) * kDRP + c];
+#pragma unroll
+    for (int o = 0; o < 8; ++o) {
+      const int r = r0 + o, y = y0 - kDH0 + r;
+      uint4 v = make_uint4(0u, 0u, 0u, 0u);
+      if (y >= 0 && y < H && x >= 0 && x < W) {
+        float mx = -INFINITY, mn = INFINITY, mw = -INFINITY;
+#pragma unroll
+        for (int k = 0; k < 5; ++k) { mx = fmaxf(mx, r9x[o + k]); mn = fminf(mn, r9n[o + k]); }
+#pragma unroll
+        for (int k = 0; k < 15; ++k) mw = fmaxf(mw, r15[o + k]);
+        const float d0 = sD0[(r + kDHD - kDH0) * kDDP + c + 8];
+        const float mxc = fmaxf(mx, 1e-3f);
+        const bool cand = (mx - mn > __fmul_rn(0.3f, mxc)) && (d0 >= mx - __fmul_rn(0.65f, mx - mn)) && vq[o] != 0 && d0 > 0.f;
+        v.x = pack2(d0 / mxc, mn / mxc);
+        v.y = pack2(d0 / fmaxf(mw, 1e-3f), logf(fmaxf(d0, 0.05f)) / 3.f);
+        v.z = pack2(cand ? 1.f : 0.f, cf[o]);
+        v.w = pack2(oc[o], vq[o] != 0 ? 1.f : 0.f);
+      }
+      *reinterpret_cast<uint4*>(sIn + static_cast<size_t>(r * F0::C + c) * 16) = v;
+    }
+  }
+  __syncthreads();                                                        // d0 (plane 1's space) is dead from here
+  // ---- B4: inputs 8..11 (plane 1): the grey fine left image, 2 x 2 space-to-depth; one thread = one lr cell = run pixels 2 x 2
+  uint2 f1[9], f2[5], f3[5], f4[5];                                       // the weights' B fragments of this lane (needed from layer 1 on)
+#pragma unroll
+  for (int c = 0; c < 9; ++c) f1[c] = wt->f1[c][lane];
+#pragma unroll
+  for (int c = 0; c < 5; ++c) { f2[c] = wt->f2[c][lane]; f3[c] = wt->f3[c][lane]; f4[c] = wt->f4[c][lane]; }
+  for (int it = tid; it < (F0::R / 2) * (F0::C / 2); it += kDT) {
+    const int cy = it / (F0::C / 2), cx = it - cy * (F0::C / 2);
+    const int yb = y0 - kDH0 + 2 * cy, xb = x0 - kDH0 + 2 * cx;            // the cell's first run pixel (even: H, W even, checked)
+    uint4 v[4] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
+    if (yb >= 0 && yb < H && xb >= 0 && xb < W) {
+      const __half* cell = p.lr + ((static_cast<size_t>(run) * (H >> 1) + (yb >> 1)) * (W >> 1) + (xb >> 1)) * 48;
+      unsigned int wd[24];                                                // the cell's 48 halves as 24 words: word ch 8 + fy 2 + fx / 2
+      if (vec) {
+#pragma unroll
+        for (int k = 0; k < 6; ++k) {
+          const uint4 q = __ldg(reinterpret_cast<const uint4*>(cell) + k);
+          wd[4 * k] = q.x; wd[4 * k + 1] = q.y; wd[4 * k + 2] = q.z; wd[4 * k + 3] = q.w;
+        }
+      } else {
+#pragma unroll
+        for (int k = 0; k < 24; ++k) wd[k] = __ldg(reinterpret_cast<const unsigned int*>(cell) + k);
+      }
+#pragma unroll
+      for (int a = 0; a < 2; ++a) {
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+          float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+#pragma unroll
+          for (int ch = 0; ch < 3; ++ch) {
+            const float2 u = unpack2(wd[ch * 8 + 4 * a + b]);             // fine row 2 a of the cell, columns 2 b, 2 b + 1
+            const float2 l = unpack2(wd[ch * 8 + 4 * a + 2 + b]);         // fine row 2 a + 1
+            s0 += u.x; s1 += u.y; s2 += l.x; s3 += l.y;
+          }
+          v[2 * a + b].x = pack2(s0 * (1.f / 3.f), s1 * (1.f / 3.f));
+          v[2 * a + b].y = pack2(s2 * (1.f / 3.f), s3 * (1.f / 3.f));
+        }
+      }
+    }
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+      for (int b = 0; b < 2; ++b)
+        *reinterpret_cast<uint4*>(sIn + kDPlane + static_cast<size_t>((2 * cy + a) * F0::C + 2 * cx + b) * 16) = v[2 * a + b];
+  }
+  __syncthreads();
+  const uint32_t aIn = static_cast<uint32_t>(__cvta_generic_to_shared(sIn)), aB = static_cast<uint32_t>(__cvta_generic_to_shared(sB));
+  if (ARCH == 0) {
+    det_layer<kDH0, kDH1, 1, 9, false>(aIn, sB, f1, wt->b[0][2 * t], wt->b[0][2 * t + 1], wt, y0, x0, H, W, pm, base, warp, lane);
+    __syncthreads();
+    det_layer<kDH1, kDH2, 2, 5, false>(aB, sIn, f2, wt->b[1][2 * t], wt->b[1][2 * t + 1], wt, y0, x0, H, W, pm, base, warp, lane);
+    __syncthreads();
+    det_layer<kDH2, kDH3, 4, 5, false>(aIn, sB, f3, wt->b[2][2 * t], wt->b[2][2 * t + 1], wt, y0, x0, H, W, pm, base, warp, lane);
+    __syncthreads();
+    det_layer<kDH3, 0, 1, 5, true, OM>(aB, nullptr, f4, wt->b[3][2 * t], wt->b[3][2 * t + 1], wt, y0, x0, H, W, pm, base, warp, lane);
+  } else {                                                                // dilations 4 / 2 / 1 / 1: halos 4 / 2 / 1 after layers 1 / 2 / 3
+    det_layer<kDH0, 4, 4, 9, false>(aIn, sB, f1, wt->b[0][2 * t], wt->b[0][2 * t + 1], wt, y0, x0, H, W, pm, base, warp, lane);
+    __syncthreads();
+    det_layer<4, 2, 2, 5, false>(aB, sIn, f2, wt->b[1][2 * t], wt->b[1][2 * t + 1], wt, y0, x0, H, W, pm, base, warp, lane);
+    __syncthreads();
+    det_layer<2, 1, 1, 5, false>(aIn, sB, f3, wt->b[2][2 * t], wt->b[2][2 * t + 1], wt, y0, x0, H, W, pm, base, warp, lane);
+    __syncthreads();
+    det_layer<1, 0, 1, 5, true, OM>(aB, nullptr, f4, wt->b[3][2 * t], wt->b[3][2 * t + 1], wt, y0, x0, H, W, pm, base, warp, lane);
+  }
+  }
+}
+
+// The .fpd weights file (scripts/export_protect.py): 16 x 32-bit header words, then float32 weights in PyTorch order
+//   word 0 = 0x31445046 ("FPD1"), 1 = version 1, 2 = C (8), 3 = inputs (12), 4..7 = the dilations (1, 2, 4, 1 or 4, 2, 1, 1), 8 = thr (float, the
+//   default threshold), 9 = deg (float 0.3), 10 = prot (float 0.65), 11 / 12 = the rule window rows / columns (5, 9), 13 = the wide
+//   window (15), 14 / 15 = 0; weights: body.0 [8][12][3][3] + [8], body.2 / body.4 / body.6 [8][8][3][3] + [8], body.8 [1][8] + [1].
+constexpr int kDetNW = 8 * 12 * 9 + 8 + 3 * (8 * 8 * 9 + 8) + 8 + 1;
+constexpr float kDetDeg = 0.3f, kDetProt = 0.65f;                          // the detector's candidate test (frf_det_test_kernel, header
+constexpr int kDetKY = 5, kDetKX = 9;                                      // words 9 - 12): the stage's rule must be the same
+int ParseDet(const void* blob, size_t bytes, const float** w, float* thr, int* arch = nullptr) {
+  if (!blob || bytes < 64) return Fail("protection detector: file too short");
+  int32_t h[16];
+  memcpy(h, blob, 64);
+  float hf[16];
+  memcpy(hf, blob, 64);
+  if (h[0] != 0x31445046) return Fail("protection detector: not an .fpd file (export it with scripts/export_protect.py)");
+  if (h[1] != 1) return Fail("protection detector: version " + std::to_string(h[1]) + " (this build reads version 1)");
+  const bool d1241 = h[4] == 1 && h[5] == 2 && h[6] == 4 && h[7] == 1, d4211 = h[4] == 4 && h[5] == 2 && h[6] == 1 && h[7] == 1;
+  if (h[2] != 8 || h[3] != 12 || !(d1241 || d4211))
+    return Fail("protection detector: this build runs C 8, 12 inputs, dilations 1 / 2 / 4 / 1 or 4 / 2 / 1 / 1 only");
+  if (arch) *arch = d4211 ? 1 : 0;
+  if (hf[9] != kDetDeg || hf[10] != kDetProt || h[11] != kDetKY || h[12] != kDetKX || h[13] != 15 || h[14] != 0 || h[15] != 0)
+    return Fail("protection detector: candidate test deg 0.3 / prot 0.65 / window 5 x 9 / wide window 15 only");
+  if (!(hf[8] > 0.f && hf[8] < 1.f)) return Fail("protection detector: threshold must be in (0, 1)");
+  if (bytes != 64 + static_cast<size_t>(kDetNW) * 4) return Fail("protection detector: file size does not match C 8");
+  const unsigned char* wb = static_cast<const unsigned char*>(blob) + 64;
+  for (int i = 0; i < kDetNW; ++i) {                                      // a damaged file must not switch the protection off unnoticed
+    float v;
+    memcpy(&v, wb + 4 * static_cast<size_t>(i), 4);
+    if (!isfinite(v)) return Fail("protection detector: weight " + std::to_string(i) + " is not finite (damaged file?)");
+  }
+  *w = reinterpret_cast<const float*>(wb);
+  *thr = hf[8];
+  return 0;
+}
+
+std::vector<unsigned char> BuildDet(const float* w, float thr) {
+  std::vector<unsigned char> out(sizeof(DetW), 0);
+  const float* l1w = w;                     // [8][12][3][3]
+  const float* l1b = l1w + 8 * 12 * 9;
+  const float* lw[3];
+  const float* lb[3];
+  const float* q = l1b + 8;
+  for (int l = 0; l < 3; ++l) { lw[l] = q; lb[l] = q + 8 * 8 * 9; q = lb[l] + 8; }
+  const float* wo = q;
+  const float* bo = q + 8;
+  for (int c = 0; c < 9; ++c)               // layer 1: chunk = tap c
+    PutFrag(out, offsetof(DetW, f1) + static_cast<size_t>(c) * 256, 0, 16, 0,
+            [&](int k, int n) { return k < 12 ? l1w[(n * 12 + k) * 9 + c] : 0.f; });
+  const size_t offs[3] = {offsetof(DetW, f2), offsetof(DetW, f3), offsetof(DetW, f4)};
+  for (int l = 0; l < 3; ++l)
+    for (int c = 0; c < 5; ++c)
+      PutFrag(out, offs[l] + static_cast<size_t>(c) * 256, 0, 16, 0, [&](int k, int n) {
+        const int tap = 2 * c + (k >> 3), ic = k & 7;
+        return tap < 9 ? lw[l][(n * 8 + ic) * 9 + tap] : 0.f;
+      });
+  DetW* d = reinterpret_cast<DetW*>(out.data());
+  for (int n = 0; n < 8; ++n) {
+    d->b[0][n] = l1b[n];
+    for (int l = 0; l < 3; ++l) d->b[l + 1][n] = lb[l][n];
+    d->wo[n] = wo[n];
+  }
+  d->bo = bo[0];
+  d->thr = logf(thr / (1.f - thr));
+  d->thr2 = d->thr;
+  return out;
+}
+
 struct Handle {
   Blob blob;
   FrfDev p;
@@ -4105,9 +4766,28 @@ struct Handle {
   LaunchFn kt_launch = nullptr;
   size_t smem_t = 0;
   int grid_t = 0;
+  DetW* det_w = nullptr;                                                    // round 30: the protection detector (frf_set_protect;
+  uint8_t* det_mask = nullptr;                                              // in the caller's workspace) and its mask; det_run = this
+  bool det_run = false;                                                     // handle computes it (frf_share_protect: reads another's)
+  int det_nb = 0;                                                           // v3: persistent blocks of frf_det_kernel (2 per SM)
+  int det_arch = 0;                                                         // dilation order of the detector (0: 1 2 4 1, 1: 4 2 1 1)
+  int* det_cnt = nullptr;                                                   // v3: number of listed tiles (zeroed per run) and the list
+  int* det_list = nullptr;
+  bool det_ext = false;                                                     // round 34: dense two-mask run by frf_detect (frf_protect_external)
+  int det_nb1 = 0;                                                          // its persistent blocks
+  cudaStream_t det_st = nullptr;                                            // v5: the detector's own stream (frf_run: forked from the caller's
+  cudaEvent_t det_fork = nullptr, det_join = nullptr;                       // stream before the head, joined before the smoothing)
   int s2d_part = 0;                                                         // timing builds (-DFRF_DEBUG_ENV -DFRF_S2D_TIMING) only: 1 / 2 = only the
                                                                             // first / second head kernel; always 0 otherwise
   std::string desc;
+  Handle() = default;
+  Handle(const Handle&) = delete;
+  Handle& operator=(const Handle&) = delete;
+  ~Handle() {
+    if (det_fork) cudaEventDestroy(det_fork);
+    if (det_join) cudaEventDestroy(det_join);
+    if (det_st) cudaStreamDestroy(det_st);
+  }
 };
 
 struct WsLayout {
@@ -4412,6 +5092,9 @@ int frf_set_smooth(void* hv, int smr, float sms, float smt, float deg, int dky, 
     return Fail(lat ? "smoothing: r 1..4 (lattice mode), sigma > 0, no-decrease window odd <= 15"
                     : "smoothing: r 0..3, sigma > 0, no-decrease window odd <= 15");
   FrfDev& p = static_cast<Handle*>(hv)->p;
+  if (p.pmask && (smr < 1 || deg != p.deg || dky != p.dky || dkx != p.dkx))   // round 30: the mask was checked against this rule
+    return Fail("frf_set_smooth: a protection mask is attached (frf_set_protect / frf_share_protect): the smoothing and the "
+                "no-decrease rule (deg, window) must stay as they are");
   p.smr = smr; p.sms = sms; p.smt = smt; p.deg = deg; p.dky = dky; p.dkx = dkx;
   return 0;
 }
@@ -4427,6 +5110,200 @@ int frf_set_guard(void* hv, float geg, int gky, int gkx) {
   return 0;
 }
 
+size_t frf_protect_bytes(const void* blob, size_t blob_bytes, int H, int W, int runs) {
+  const float* w;
+  float thr;
+  if (ParseDet(blob, blob_bytes, &w, &thr) != 0) return 0;
+  if (H <= 0 || W <= 0 || runs <= 0) {
+    Fail("frf_protect_bytes: bad grid");
+    return 0;
+  }
+  const size_t tiles = static_cast<size_t>((W + kDTX - 1) / kDTX) * ((H + kDTY - 1) / kDTY) * runs;
+  return al16(sizeof(DetW)) + al16(static_cast<size_t>(runs) * H * W) + al16(4 * (tiles + 1));   // weights, mask, v3 tile counter + list
+}
+
+int frf_set_protect(void* hv, const void* blob, size_t blob_bytes, float thr, void* ws, size_t ws_bytes) {
+  if (!hv) return Fail("null handle");
+  Handle* h = static_cast<Handle*>(hv);
+  if (h->p.pmask) return Fail("frf_set_protect: this handle already has a protection mask (set it once, at setup)");
+  const float* w;
+  float fthr;
+  int arch = 0;
+  if (ParseDet(blob, blob_bytes, &w, &fthr, &arch) != 0) return -1;
+  if (thr <= 0.f) thr = fthr;
+  if (!(thr < 1.f)) return Fail("frf_set_protect: threshold must be in (0, 1)");
+  if (h->lat) return Fail("frf_set_protect: lattice mode is not supported (its smoothing kernels have no mask)");
+  if ((h->p.H & 1) || (h->p.W & 1)) return Fail("frf_set_protect: the run grid must have an even height and width (lr cells of 2 x 2)");
+  if (!(h->p.smr > 0 && h->p.deg > 0.f)) return Fail("frf_set_protect: needs the smoothing with the no-decrease rule (smr > 0, deg > 0)");
+  if (fabsf(h->p.deg - kDetDeg) > 1e-6f || fabsf(h->p.prot - kDetProt) > 1e-6f || h->p.dky != kDetKY || h->p.dkx != kDetKX) {
+    char m[400];                                                          // its mask is valid only at its own candidates
+    snprintf(m, sizeof(m), "frf_set_protect: the detector was trained for the no-decrease rule deg %.2f / prot %.2f / window %d x %d "
+             "(the r28 *_p65 stage files), this stage's file has deg %.3g / prot %.3g / window %d x %d: use a matching refine_model "
+             "or turn the mask off (protect_model \"\")", kDetDeg, kDetProt, kDetKY, kDetKX, h->p.deg, h->p.prot, h->p.dky, h->p.dkx);
+    return Fail(m);
+  }
+  const size_t mb = static_cast<size_t>(h->p.runs) * h->p.H * h->p.W;
+  const size_t tiles = static_cast<size_t>((h->p.W + kDTX - 1) / kDTX) * ((h->p.H + kDTY - 1) / kDTY) * h->p.runs;
+  const size_t need = al16(sizeof(DetW)) + al16(mb) + al16(4 * (tiles + 1));
+  if (!ws || ws_bytes < need) return Fail("frf_set_protect: workspace too small (" + std::to_string(ws_bytes) + " < " + std::to_string(need) + ")");
+  const std::vector<unsigned char> dw = BuildDet(w, thr);
+  unsigned char* base = static_cast<unsigned char*>(ws);
+  cudaError_t e = cudaMemcpy(base, dw.data(), dw.size(), cudaMemcpyHostToDevice);
+  if (e == cudaSuccess) e = cudaMemset(base + al16(sizeof(DetW)), 1, mb);   // 1 = the full rule until the detector has run
+  if (e == cudaSuccess) e = cudaFuncSetAttribute(arch ? frf_det_kernel<1> : frf_det_kernel<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, kDSmem);
+  int dev = 0, nsm = 0, per = 0;
+  if (e == cudaSuccess) e = cudaGetDevice(&dev);
+  if (e == cudaSuccess) e = cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
+  if (e == cudaSuccess) e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, arch ? frf_det_kernel<1> : frf_det_kernel<0>, kDT, kDSmem);
+  if (e != cudaSuccess) return Fail(std::string("frf_set_protect: ") + cudaGetErrorString(e));
+  if (per < 1 || nsm < 1) return Fail("frf_set_protect: the detector kernel does not fit on this GPU");
+  if (!h->det_st && !getenv("FRF_DET_SERIAL")) {                          // v5: concurrent detector (FRF_DET_SERIAL=1: same stream as before)
+    cudaStream_t ds = nullptr;                                            // created before anything of the handle changes; all or none
+    cudaEvent_t ef = nullptr, ej = nullptr;
+    e = cudaStreamCreateWithFlags(&ds, cudaStreamNonBlocking);
+    if (e == cudaSuccess) e = cudaEventCreateWithFlags(&ef, cudaEventDisableTiming);
+    if (e == cudaSuccess) e = cudaEventCreateWithFlags(&ej, cudaEventDisableTiming);
+    if (e != cudaSuccess) {
+      if (ej) cudaEventDestroy(ej);
+      if (ef) cudaEventDestroy(ef);
+      if (ds) cudaStreamDestroy(ds);
+      return Fail(std::string("frf_set_protect (detector stream): ") + cudaGetErrorString(e));
+    }
+    h->det_st = ds; h->det_fork = ef; h->det_join = ej;
+  }
+  h->det_nb = nsm * per;
+  h->det_arch = arch;
+  h->det_cnt = reinterpret_cast<int*>(base + al16(sizeof(DetW)) + al16(mb));
+  h->det_list = h->det_cnt + 1;
+  h->det_w = reinterpret_cast<DetW*>(base);
+  h->det_mask = reinterpret_cast<uint8_t*>(base + al16(sizeof(DetW)));
+  h->det_run = true;
+  h->p.pmask = h->det_mask;
+  char buf[96];
+  snprintf(buf, sizeof(buf), "; protection mask (detector C 8, dilations %s, thr %.3f%s)", arch ? "4 2 1 1" : "1 2 4 1", thr,
+           h->det_st ? ", own stream" : "");
+  h->desc += buf;
+  return 0;
+}
+
+int frf_share_protect(void* hv, void* srcv) {
+  if (!hv || !srcv) return Fail("null handle");
+  Handle* h = static_cast<Handle*>(hv);
+  const Handle* s = static_cast<const Handle*>(srcv);
+  if (h == s) return Fail("frf_share_protect: a handle cannot share its own mask");
+  if (h->p.pmask) return Fail("frf_share_protect: this handle already has a protection mask (it may be another stage's source)");
+  if (!s->det_run || !s->det_mask) return Fail("frf_share_protect: the source handle runs no detector (frf_set_protect it first)");
+  if (h->lat) return Fail("frf_share_protect: lattice mode is not supported (its smoothing kernels have no mask)");
+  if (!(h->p.smr > 0 && h->p.deg > 0.f)) return Fail("frf_share_protect: needs the smoothing with the no-decrease rule (smr > 0, deg > 0)");
+  if (h->p.runs != s->p.runs || h->p.H != s->p.H || h->p.W != s->p.W) return Fail("frf_share_protect: the grids differ");
+  if (h->p.deg != s->p.deg || h->p.prot != s->p.prot || h->p.dky != s->p.dky || h->p.dkx != s->p.dkx)
+    return Fail("frf_share_protect: the two stages' no-decrease rules differ (the detector was checked against the source's)");
+  h->det_run = false;
+  h->p.pmask = s->det_mask;
+  h->desc += "; protection mask of the first stage";
+  return 0;
+}
+
+// Round 34 (refinement 4): the protection detector run by the caller, before the stage, on a disparity of its choice (the C5 head output,
+// src/side_choice.cu), on the tiles with a rule candidate AND the tiles the caller marks (force_tiles: those the side choice's veto window
+// reads), two masks in the one byte: bit 0 = sigmoid > the frf_set_protect threshold (the stage's rule mask, read as before: != 0), bit 1 =
+// sigmoid > veto_thr. Other tiles get 1 (= the full rule, no veto): the stage's rule does not block outside its candidates and the veto
+// reads no other tile, so both see what a dense run gives. The stage then runs no detector of its own (det_run off) and uses that mask.
+int frf_protect_external(void* hv, float veto_thr) {
+  if (!hv) return Fail("null handle");
+  Handle* h = static_cast<Handle*>(hv);
+  if (!h->det_run || !h->det_mask || h->det_ext) return Fail("frf_protect_external: needs a handle with its own detector (frf_set_protect, once)");
+  if (!(veto_thr > 0.f && veto_thr < 1.f)) return Fail("frf_protect_external: the veto threshold must be in (0, 1)");
+  const float t2 = logf(veto_thr / (1.f - veto_thr));
+  cudaError_t e = cudaMemcpy(reinterpret_cast<unsigned char*>(h->det_w) + offsetof(DetW, thr2), &t2, sizeof(float), cudaMemcpyHostToDevice);
+  if (e == cudaSuccess)
+    e = cudaFuncSetAttribute(h->det_arch ? frf_det_kernel<1, 1> : frf_det_kernel<0, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, kDSmem);
+  int dev = 0, nsm = 0, per = 0;
+  if (e == cudaSuccess) e = cudaGetDevice(&dev);
+  if (e == cudaSuccess) e = cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
+  if (e == cudaSuccess) e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, h->det_arch ? frf_det_kernel<1, 1> : frf_det_kernel<0, 1>, kDT, kDSmem);
+  if (e == cudaSuccess) e = cudaDeviceSynchronize();
+  if (e != cudaSuccess) return Fail(std::string("frf_protect_external: ") + cudaGetErrorString(e));
+  if (per < 1 || nsm < 1) return Fail("frf_protect_external: the detector kernel does not fit on this GPU");
+  h->det_nb1 = nsm * per;
+  h->det_run = false;
+  h->det_ext = true;
+  char buf[96];
+  snprintf(buf, sizeof(buf), "; detector run by the caller before the stage (second mask p > %.2f)", veto_thr);
+  h->desc += buf;
+  return 0;
+}
+
+int frf_detect(void* hv, const void* lr, const void* vl, const void* vr, const void* disp, const void* occ, const void* conf,
+               const void* force_tiles, void* stream) {
+  if (!hv || !lr || !vl || !disp || !occ || !conf || !force_tiles) return Fail("frf_detect: null argument");
+  Handle* h = static_cast<Handle*>(hv);
+  if (!h->det_ext) return Fail("frf_detect: frf_protect_external first");
+  FrfDev p = h->p;
+  p.lr = static_cast<const __half*>(lr);
+  p.vl = static_cast<const uint8_t*>(vl);
+  p.vr = static_cast<const uint8_t*>(vr);
+  p.disp = const_cast<float*>(static_cast<const float*>(disp));
+  p.occ = static_cast<const float*>(occ);
+  p.conf = static_cast<const float*>(conf);
+  const cudaStream_t st = static_cast<cudaStream_t>(stream);
+  const dim3 grid((p.W + kDTX - 1) / kDTX, (p.H + kDTY - 1) / kDTY, p.runs);
+  const int vec = (p.W % 4 == 0 && (reinterpret_cast<uintptr_t>(p.disp) & 15) == 0 && (reinterpret_cast<uintptr_t>(p.lr) & 15) == 0) ? 1 : 0;
+  if (cudaMemsetAsync(h->det_cnt, 0, sizeof(int), st) != cudaSuccess) return Fail("frf_detect: cudaMemsetAsync (tile counter)");
+  frf_det_test_or_kernel<<<grid, kDT, 0, st>>>(p, h->det_mask, h->det_cnt, h->det_list, vec, static_cast<const uint8_t*>(force_tiles));
+  if (h->det_arch)
+    frf_det_kernel<1, 1><<<h->det_nb1, kDT, kDSmem, st>>>(p, h->det_w, h->det_mask, h->det_cnt, h->det_list, static_cast<int>(grid.x),
+                                                         static_cast<int>(grid.y), vec);
+  else
+    frf_det_kernel<0, 1><<<h->det_nb1, kDT, kDSmem, st>>>(p, h->det_w, h->det_mask, h->det_cnt, h->det_list, static_cast<int>(grid.x),
+                                                         static_cast<int>(grid.y), vec);
+  const cudaError_t e = cudaGetLastError();
+  return e == cudaSuccess ? 0 : Fail(std::string("frf_detect: ") + cudaGetErrorString(e));
+}
+
+void frf_det_tiles(int* rows, int* cols) {
+  if (rows) *rows = kDTY;
+  if (cols) *cols = kDTX;
+}
+
+const void* frf_protect_mask(void* hv) { return hv ? static_cast<Handle*>(hv)->det_mask : nullptr; }
+
+// Round 34 (refinement 4, round 31's second pass, design_r31/learn/plugin_wsm31b.py): the stage's value smoothing WITHOUT a network on
+// the stage's output: correction 0, every valid pixel with a finite disparity > 0 is a tap and is smoothed (Gaussian sms x the value test
+// |v_j - v_i| <= tau v_i over the (2 smr + 1)^2 window), then the no-decrease rule of the stage file (deg / prot / dky x dkx) WITHOUT the
+// protection mask, max(d + c, 0); other pixels keep their value. Uses the stage's corr / flag / dout workspace (free after its run).
+__global__ void frf_pass2_prep_kernel(int n, const uint8_t* __restrict__ vl, const float* __restrict__ disp, uint8_t* __restrict__ flag,
+                                      float* __restrict__ corr) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float d = disp[i];
+  flag[i] = (vl[i] != 0 && isfinite(d) && d > 0.f) ? 1 : 0;
+  corr[i] = 0.f;
+}
+
+int frf_smooth_pass(void* hv, float tau, float sigma, int radius, const void* vl, void* disp, void* stream) {
+  if (!hv || !vl || !disp) return Fail("frf_smooth_pass: null argument");
+  Handle* h = static_cast<Handle*>(hv);
+  if (h->lat) return Fail("frf_smooth_pass: not with a lattice stage (no dense flag / corr buffers)");
+  if (!(tau > 0.f) || !(sigma > 0.f) || radius != 2) return Fail("frf_smooth_pass: needs tau > 0, sigma > 0 and radius 2");
+  if (!(h->p.deg > 0.f) || h->p.dky != 5 || h->p.dkx != 9) return Fail("frf_smooth_pass: needs a stage file with the 5 x 9 no-decrease rule");
+  FrfDev ps = h->p;
+  ps.vl = static_cast<const uint8_t*>(vl);
+  ps.disp = static_cast<float*>(disp);
+  ps.smt = -tau;
+  ps.sms = sigma;
+  ps.smr = radius;
+  ps.pmask = nullptr;
+  const cudaStream_t st = static_cast<cudaStream_t>(stream);
+  const int n = ps.runs * ps.H * ps.W;
+  frf_pass2_prep_kernel<<<(n + 255) / 256, 256, 0, st>>>(n, ps.vl, ps.disp, ps.flag, ps.corr);
+  const dim3 grid((ps.W + kSX - 1) / kSX, (ps.H + kSY - 1) / kSY, ps.runs), blk(kSX, kSY);
+  frf_smooth_vs_kernel<2, 5, 9><<<grid, blk, 0, st>>>(ps);
+  cudaError_t e = cudaMemcpyAsync(ps.disp, ps.dout, h->d_bytes, cudaMemcpyDeviceToDevice, st);
+  if (e == cudaSuccess) e = cudaGetLastError();
+  return e == cudaSuccess ? 0 : Fail(std::string("frf_smooth_pass: ") + cudaGetErrorString(e));
+}
+
 int frf_run_part(void* hv, int part, const void* lr, const void* vl, const void* vr, void* disp, const void* occ, const void* conf,
                  void* stream) {
   if (!hv) return Fail("null handle");
@@ -4439,7 +5316,39 @@ int frf_run_part(void* hv, int part, const void* lr, const void* vl, const void*
   p.occ = static_cast<const float*>(occ);
   p.conf = static_cast<const float*>(conf);
   const cudaStream_t st = static_cast<cudaStream_t>(stream);
-  if (part < 0 || part > 5) return Fail("frf_run_part: part must be 0..5");
+  if (part < 0 || part > 6) return Fail("frf_run_part: part must be 0..6");
+  // round 30: the protection detector (tile test + listed tiles) reads only this set's disp / lr / vl / occ / conf, which the head and
+  // the net leave untouched while the smoothing is on (they write corr; disp changes with the smoothing's copy).
+  auto launch_det = [&](cudaStream_t s) -> int {
+    const dim3 grid((p.W + kDTX - 1) / kDTX, (p.H + kDTY - 1) / kDTY, p.runs);
+    const int vec = (p.W % 4 == 0 && (reinterpret_cast<uintptr_t>(p.disp) & 15) == 0 && (reinterpret_cast<uintptr_t>(p.lr) & 15) == 0) ? 1 : 0;
+    if (cudaMemsetAsync(h->det_cnt, 0, sizeof(int), s) != cudaSuccess) return Fail("frf_run_part: cudaMemsetAsync (detector tile counter)");
+    frf_det_test_kernel<<<grid, kDT, 0, s>>>(p, h->det_mask, h->det_cnt, h->det_list, vec);   // v3: tile test + list
+    if (h->det_arch)
+      frf_det_kernel<1><<<h->det_nb, kDT, kDSmem, s>>>(p, h->det_w, h->det_mask, h->det_cnt, h->det_list, static_cast<int>(grid.x),
+                                                       static_cast<int>(grid.y), vec);
+    else
+      frf_det_kernel<0><<<h->det_nb, kDT, kDSmem, s>>>(p, h->det_w, h->det_mask, h->det_cnt, h->det_list, static_cast<int>(grid.x),
+                                                       static_cast<int>(grid.y), vec);   // vec: float4 / 16-byte loads allowed
+    return 0;
+  };
+  const bool det_conc = h->det_run && part == 0 && h->det_st && p.smr > 0 && !h->lat;
+  struct DetJoin {                                                          // an error return between the fork and the join still joins
+    Handle* h;                                                              // det_st back into the caller's stream (graph capture)
+    cudaStream_t st;
+    bool on;
+    DetJoin(Handle* a, cudaStream_t b) : h(a), st(b), on(false) {}
+    ~DetJoin() {
+      if (on) { cudaEventRecord(h->det_join, h->det_st); cudaStreamWaitEvent(st, h->det_join, 0); }
+    }
+  } dj(h, st);
+  if (det_conc) {                                                           // v5: fork the detector onto its own stream
+    if (cudaEventRecord(h->det_fork, st) != cudaSuccess || cudaStreamWaitEvent(h->det_st, h->det_fork, 0) != cudaSuccess)
+      return Fail("frf_run_part: detector fork");
+    dj.on = true;
+    if (launch_det(h->det_st) != 0) return -1;
+    if (cudaEventRecord(h->det_join, h->det_st) != cudaSuccess) return Fail("frf_run_part: detector join record");
+  }
   if (part == 0 || part == 1) {
     if ((h->lat && !h->netlat) || h->s2d) {                                 // two-level lattice on a net without a lattice, S2D block
       FrfDev pa = p;                                                        // head: the LAT 0 feature kernel; none of these modes
@@ -4458,6 +5367,14 @@ int frf_run_part(void* hv, int part, const void* lr, const void* vl, const void*
     if (h->s2d_part != 2) h->kb.launch(p, h->grid_b, h->smem_b, st);
     if (h->s2d && h->s2d_part != 1) h->kt_launch(p, h->grid_t, h->smem_t, st);   // S2D block head: first layer -> h map, then the tail kernel
   }
+  if (h->det_run && (part == 0 || part == 2 || part == 6)) {                // round 30: the protection mask from this set's disp
+    if (det_conc) {                                                         // v5: computed on det_st since the head; wait for it
+      if (cudaStreamWaitEvent(st, h->det_join, 0) != cudaSuccess) return Fail("frf_run_part: cudaStreamWaitEvent (detector join)");
+      dj.on = false;
+    } else if (launch_det(st) != 0) {
+      return -1;
+    }
+  }
   if ((part == 0 || part == 2 || part == 5) && p.smr > 0) {
     const dim3 grid((p.W + kSX - 1) / kSX, (p.H + kSY - 1) / kSY, p.runs), blk(kSX, kSY);
     const bool dec59 = p.deg > 0.f && p.dky == 5 && p.dkx == 9, nodec = !(p.deg > 0.f);
@@ -4474,7 +5391,11 @@ int frf_run_part(void* hv, int part, const void* lr, const void* vl, const void*
 #endif
 #endif
     } else if (getenv("FRF_SMOOTH_GENERIC")) frf_smooth_kernel<<<grid, blk, 0, st>>>(p);      // debug: the generic form
-    else if (p.smr == 2 && dec59) frf_smooth_fast_kernel<2, 5, 9><<<grid, blk, 0, st>>>(p);
+    else if (p.smt < 0.f && dec59 && !getenv("FRF_SMOOTH_FAST1") && p.smr >= 1 && p.smr <= 3) {   // R29 E-SM: value smoothing, one
+      if (p.smr == 2) frf_smooth_vs_kernel<2, 5, 9><<<grid, blk, 0, st>>>(p);                   // load per tap (FRF_SMOOTH_FAST1:
+      else if (p.smr == 1) frf_smooth_vs_kernel<1, 5, 9><<<grid, blk, 0, st>>>(p);              // the round-23 fast kernels below)
+      else frf_smooth_vs_kernel<3, 5, 9><<<grid, blk, 0, st>>>(p);
+    } else if (p.smr == 2 && dec59) frf_smooth_fast_kernel<2, 5, 9><<<grid, blk, 0, st>>>(p);
     else if (p.smr == 1 && dec59) frf_smooth_fast_kernel<1, 5, 9><<<grid, blk, 0, st>>>(p);
     else if (p.smr == 3 && dec59) frf_smooth_fast_kernel<3, 5, 9><<<grid, blk, 0, st>>>(p);
     else if (p.smr == 2 && nodec) frf_smooth_fast_kernel<2, 0, 0><<<grid, blk, 0, st>>>(p);

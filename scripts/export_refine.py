@@ -132,6 +132,8 @@ def main():
     ap.add_argument('--smooth', default='', help='r,sigma,tau,deg[,dky,dkx]: correction smoothing (overrides the checkpoint; r 0 = off)')
     ap.add_argument('--prot', type=float, default=1.0, help='round 25: no-decrease protection fraction in (0, 1] (1 = every pixel of an edge '
                     'window, as before); < 1 writes a version-3 file (header extension float 0), which builds before round 25 refuse')
+    ap.add_argument('--value-smoothing', action='store_true', help='round 27: VALUE smoothing (the corrected map d0 + c is smoothed, '
+                    'guided by itself; header float 5 = -tau): writes a VERSION-5 file (the version-4 layout), which builds before round 27 refuse')
     ap.add_argument('--corr-lattice', default='', help='round 26: cy,cx = the CORRECTION lattice of a two-level lattice file (each the '
                     'net lattice step of the checkpoint or twice it, at most 4; ctx2 heads): the last 3x3 head layer, h1 and h2 only at the '
                     'pixels y %% cy == 0, x %% cx == 0. Absent or equal to the net lattice: the file as before')
@@ -374,6 +376,12 @@ def main():
         ext = struct.pack('<8f', a.prot, float(sy), float(sx), 0.0, 0.0, 2.0, 0.0, 0.0)
     if hyb:                                                                     # version 4, row-lattice S2D head: (prot, ry, sx, 0, 0, 3, 0, 0)
         ext = struct.pack('<8f', a.prot, float(ry), float(hsx), 0.0, 0.0, 3.0, 0.0, 0.0)
+    if a.value_smoothing:                                                       # round 27: version 5 = the version-4 layout + value smoothing
+        if not (smr > 0 and smt > 0):
+            raise SystemExit('export_refine: --value-smoothing needs the correction smoothing (r > 0, tau > 0)')
+        if not ext:                                                             # versions 1 / 2: the extension (prot, no lattice / block)
+            ext = struct.pack('<8f', a.prot, *([0.0] * 7))
+        ints[0] = 5; flts[5] = -abs(smt)
     blob = MAGIC + struct.pack('<16i', *ints) + struct.pack('<24f', *flts) + ext + w.astype('<f4').tobytes()
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out + '.tmp', 'wb') as f:
@@ -437,6 +445,8 @@ def main():
                             'brings the correction to every pixel; edge guard not evaluated')
     jp = os.path.splitext(a.out)[0] + '.json'
     with open(jp, 'w') as f:
+        if a.value_smoothing:                                                       # round 27 (after the version-4 keys)
+            info.update(version=5, value_smoothing=1, prot=a.prot)
         json.dump(info, f, indent=1)
     print(f'export_refine: {a.out} ({len(blob)} bytes, md5 {md5}): enc {enc} C{C} K{K} span {span} head {hname}'
           f'{dwk if head == "dw" else ""} mid {mid} guard {geg} {gky}x{gkx}; smoothing r {smr} sigma {sms} tau {smt} deg {deg} {dky}x{dkx}; '

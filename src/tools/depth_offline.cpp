@@ -14,6 +14,12 @@
 // --tables PREFIX writes the piece tables PREFIX_cam<k>_{mapx,mapy}.bin (float32 [528,920]) and _ok.bin (uint8) and exits.
 // --iters N repeats the last set N times and prints timing statistics. --cpu-pieces: make the pieces on the CPU (OpenCV) instead of the
 // GPU; --no-graph: launch the GPU stages one by one; --stage-timing: time every GPU stage (synchronises after each).
+// --protect-model FILE [--protect-thr T]: round 30's learned protection mask of the stage's rule (scripts/export_protect.py; T <= 0 or
+//   absent: the file's threshold); needs --refine-model.
+// --mode f7|refine|refine4 --models DIR (round 34): the node's depth modes (F7Pipeline::ApplyMode; model files in DIR; the engine is still
+//   --engine: the t6s engine for refine4). Refinement 4's parts one by one: --side-model FILE (scripts/export_side.py; needs --refine-model
+//   and --protect-model), --pass2-tau T, --band-stop, --seg-ratio R; --refine4-debug keeps copies after its steps (--dump r4_c5,r4_mask,
+//   r4_side,r4_code,r4_stage,r4_pass2; --side-features: + r4_feat).
 // --refine-model FILE: the optional fine refinement stage (scripts/export_refine.py); --refine-debug also keeps the disparity before /
 // after it (--dump disp_net,disp_ref).
 //
@@ -94,7 +100,23 @@ std::vector<char> ReadFile(const std::string& path, size_t expect) {
 }
 
 // --pieces-list: pre-made RGBA pieces and a rig per set (see the header)
-int RunPiecesList(std::map<std::string, std::string>& a, bool stage, bool no_graph, bool refine_debug) {
+// round 34: refinement 4's options and the depth modes (shared by both inputs)
+void Refine4Options(std::map<std::string, std::string>& a, const std::map<std::string, bool>& fl, F7Pipeline::Options* po) {
+  auto get = [&](const std::string& k, const std::string& d) { return a.count(k) ? a[k] : d; };
+  po->side_model = get("side-model", "");
+  po->pass2_tau = std::stof(get("pass2-tau", "0"));
+  po->seg_ratio = std::stof(get("seg-ratio", "0"));
+  po->band_stop = fl.count("band-stop") && fl.at("band-stop");
+  po->refine4_debug = fl.count("refine4-debug") && fl.at("refine4-debug");
+  po->side_features = fl.count("side-features") && fl.at("side-features");
+  if (a.count("mode")) {
+    std::string err;
+    if (!F7Pipeline::ApplyMode(po, a["mode"], get("models", ""), &err)) throw std::runtime_error(err);
+  }
+}
+
+int RunPiecesList(std::map<std::string, std::string>& a, const std::map<std::string, bool>& flags, bool stage, bool no_graph,
+                  bool refine_debug) {
   auto get = [&](const std::string& k, const std::string& d) { return a.count(k) ? a[k] : d; };
   struct PSet {
     std::string pieces, rig, out;
@@ -131,8 +153,12 @@ int RunPiecesList(std::map<std::string, std::string>& a, bool stage, bool no_gra
   po.stage_timing = stage;
   po.cuda_graph = !no_graph;
   po.refine_model = get("refine-model", "");
+  po.refine_model2 = get("refine-model2", "");   // R28 cascade
+  po.protect_model = get("protect-model", "");   // R30 protection mask
+  po.protect_thr = std::stof(get("protect-thr", "0"));
   po.refine_debug = refine_debug;
   po.disp_offset = std::stof(get("disp-offset", "0"));
+  Refine4Options(a, flags, &po);
   F7Pipeline pipe(po, rig);
   std::printf("%s; input: pre-made pieces + per-set rig (--pieces-list %s, %zu sets)\n", pipe.Describe().c_str(), a["pieces-list"].c_str(),
               sets.size());
@@ -141,7 +167,7 @@ int RunPiecesList(std::map<std::string, std::string>& a, bool stage, bool no_gra
   uint8_t* pieces = pipe.AllocPieces();
   const int iters = std::stoi(get("iters", "0"));
   const float trust_min = std::stof(get("trust-min", "0.9"));
-  Stats s_read, s_gpu, s_up, s_rect, s_eng, s_head, s_refine, s_warp, s_merge, s_down;
+  Stats s_read, s_gpu, s_up, s_rect, s_eng, s_head, s_side, s_refine, s_warp, s_merge, s_down;
   for (size_t si = 0; si < sets.size(); ++si) {
     const PSet& S = sets[si];
     const double t0 = Now();
@@ -167,7 +193,7 @@ int RunPiecesList(std::map<std::string, std::string>& a, bool stage, bool no_gra
       const double tb = Now();
       if (it > 0) {
         s_read.Add(t1 - t0); s_gpu.Add(tb - ta);
-        s_up.Add(tm.upload_ms); s_rect.Add(tm.rectify_ms); s_eng.Add(tm.engine_ms); s_head.Add(tm.head_ms); s_refine.Add(tm.refine_ms);
+        s_up.Add(tm.upload_ms); s_rect.Add(tm.rectify_ms); s_eng.Add(tm.engine_ms); s_head.Add(tm.head_ms); s_side.Add(tm.side_ms); s_refine.Add(tm.refine_ms);
         s_warp.Add(tm.warp_ms); s_merge.Add(tm.merge_ms); s_down.Add(tm.download_ms);
         continue;
       }
@@ -195,10 +221,10 @@ int RunPiecesList(std::map<std::string, std::string>& a, bool stage, bool no_gra
     std::printf("  read pieces + rig (once):    %s\n", s_read.Str().c_str());
     std::printf("  GPU (rig + upload .. download): %s\n", s_gpu.Str().c_str());
     if (stage) {
-      std::printf("  stages: upload %s\n          rectify %s\n          engine %s\n          head %s\n          refine %s\n          warp %s\n"
-                  "          merge %s\n          download %s\n",
-                  s_up.Str().c_str(), s_rect.Str().c_str(), s_eng.Str().c_str(), s_head.Str().c_str(), s_refine.Str().c_str(), s_warp.Str().c_str(),
-                  s_merge.Str().c_str(), s_down.Str().c_str());
+      std::printf("  stages: upload %s\n          rectify %s\n          engine %s\n          head %s\n          side %s\n          refine %s\n"
+                  "          warp %s\n          merge %s\n          download %s\n",
+                  s_up.Str().c_str(), s_rect.Str().c_str(), s_eng.Str().c_str(), s_head.Str().c_str(), s_side.Str().c_str(), s_refine.Str().c_str(),
+                  s_warp.Str().c_str(), s_merge.Str().c_str(), s_down.Str().c_str());
     }
   }
   return 0;
@@ -211,6 +237,7 @@ int main(int argc, char** argv) {
     std::map<std::string, std::string> a;
     std::vector<std::string> images;
     bool stage = false, no_graph = false, cpu_pieces = false, refine_debug = false;
+    std::map<std::string, bool> flags;
     for (int i = 1; i < argc; ++i) {
       const std::string k = argv[i];
       if (k == "--stage-timing") {
@@ -221,6 +248,8 @@ int main(int argc, char** argv) {
         cpu_pieces = true;
       } else if (k == "--refine-debug") {
         refine_debug = true;
+      } else if (k == "--band-stop" || k == "--refine4-debug" || k == "--side-features") {
+        flags[k.substr(2)] = true;
       } else if (k == "--images") {
         for (int j = 0; j < 4 && i + 1 < argc; ++j) images.push_back(argv[++i]);
       } else if (k.rfind("--", 0) == 0 && i + 1 < argc) {
@@ -230,7 +259,7 @@ int main(int argc, char** argv) {
       }
     }
     auto get = [&](const std::string& k, const std::string& d) { return a.count(k) ? a[k] : d; };
-    if (a.count("pieces-list")) return RunPiecesList(a, stage, no_graph, refine_debug);
+    if (a.count("pieces-list")) return RunPiecesList(a, flags, stage, no_graph, refine_debug);
     if (!a.count("calib")) throw std::runtime_error("--calib is required (see the header of depth_offline.cpp)");
 
     CalibOptions co;
@@ -319,8 +348,12 @@ int main(int argc, char** argv) {
     po.stage_timing = stage;
     po.cuda_graph = !no_graph;
     po.refine_model = get("refine-model", "");
+    po.refine_model2 = get("refine-model2", "");   // R28 cascade
+    po.protect_model = get("protect-model", "");   // R30 protection mask
+    po.protect_thr = std::stof(get("protect-thr", "0"));
     po.refine_debug = refine_debug;
     po.disp_offset = std::stof(get("disp-offset", "0"));
+    Refine4Options(a, flags, &po);
     F7Pipeline pipe(po, rig);
     if (!cpu_pieces) pipe.EnableGpuPieces(rig, keep);
     std::printf("%s\n", pipe.Describe().c_str());
@@ -335,7 +368,7 @@ int main(int argc, char** argv) {
     const size_t ib = cpu_pieces ? 0 : static_cast<size_t>(pipe.image_height()) * pipe.image_width() * 3;
     const size_t pb = PiecePreprocessor::PieceBytes();
     const int iters = std::stoi(get("iters", "0"));
-    Stats s_dec, s_pre, s_gpu, s_cloud, s_up, s_pcs, s_rect, s_eng, s_head, s_refine, s_warp, s_merge, s_down;
+    Stats s_dec, s_pre, s_gpu, s_cloud, s_up, s_pcs, s_rect, s_eng, s_head, s_side, s_refine, s_warp, s_merge, s_down;
 
     std::array<cv::Mat, 4> img;
     std::array<std::vector<uint8_t>, 4> jpeg;
@@ -380,7 +413,7 @@ int main(int argc, char** argv) {
         const double t3 = Now();
         if (it > 0) {
           s_dec.Add(dec); s_pre.Add(t1 - t0); s_gpu.Add(t2 - t1); s_cloud.Add(t3 - t2);
-          s_up.Add(tm.upload_ms); s_pcs.Add(tm.pieces_ms); s_rect.Add(tm.rectify_ms); s_eng.Add(tm.engine_ms); s_head.Add(tm.head_ms); s_refine.Add(tm.refine_ms); s_warp.Add(tm.warp_ms);
+          s_up.Add(tm.upload_ms); s_pcs.Add(tm.pieces_ms); s_rect.Add(tm.rectify_ms); s_eng.Add(tm.engine_ms); s_head.Add(tm.head_ms); s_side.Add(tm.side_ms); s_refine.Add(tm.refine_ms); s_warp.Add(tm.warp_ms);
           s_merge.Add(tm.merge_ms); s_down.Add(tm.download_ms);
           continue;
         }
@@ -411,10 +444,10 @@ int main(int argc, char** argv) {
       std::printf("  GPU (upload .. download):    %s\n", s_gpu.Str().c_str());
       std::printf("  point cloud (CPU):           %s\n", s_cloud.Str().c_str());
       if (stage) {
-        std::printf("  stages: upload %s\n          pieces %s\n          rectify %s\n          engine %s\n          head %s\n          refine %s\n          warp %s\n"
-                    "          merge %s\n          download %s\n",
-                    s_up.Str().c_str(), s_pcs.Str().c_str(), s_rect.Str().c_str(), s_eng.Str().c_str(), s_head.Str().c_str(), s_refine.Str().c_str(),
-                    s_warp.Str().c_str(), s_merge.Str().c_str(), s_down.Str().c_str());
+        std::printf("  stages: upload %s\n          pieces %s\n          rectify %s\n          engine %s\n          head %s\n          side %s\n"
+                    "          refine %s\n          warp %s\n          merge %s\n          download %s\n",
+                    s_up.Str().c_str(), s_pcs.Str().c_str(), s_rect.Str().c_str(), s_eng.Str().c_str(), s_head.Str().c_str(), s_side.Str().c_str(),
+                    s_refine.Str().c_str(), s_warp.Str().c_str(), s_merge.Str().c_str(), s_down.Str().c_str());
       }
     }
     return 0;

@@ -19,7 +19,7 @@ def launch_setup(context, *args, **kwargs):
     root = package_root()
     # defaults that depend on where the package lives; the parameter files below override them when they set the same keys
     defaults = {
-        'engine_path': os.path.join(root, 'models', 'f7_b224_s2d.plan'),
+        'models_dir': os.path.join(root, 'models'),   # model files and engines (the depth mode picks its engine there)
         'body_mask_dir': os.path.join(root, 'config', 'body_masks', 'fleet'),
     }
     # Calibration of this drone: the launch argument, else the package's config/calibration folder, else the calibration the fleet's
@@ -40,6 +40,9 @@ def launch_setup(context, *args, **kwargs):
     drone = LaunchConfiguration('drone_params_file').perform(context) or os.path.join(root, 'config', 'calibration', 'drone_params.yaml')
     if os.path.exists(drone):
         params.append(drone)
+    # depth mode (f7 | refine | refine4): set here from the launch argument; the parameter files do not set it (an entry under the
+    # node's name in a parameter file would win over this value, as for pointcloud_frame_id; drone_params.yaml may, for one drone)
+    params.append({'depth_mode': LaunchConfiguration('depth_mode').perform(context)})
     params.append({'pointcloud_frame_id': LaunchConfiguration('pointcloud_frame_id').perform(context)})
     return [Node(
         package='depth_estimation_ros2',
@@ -59,6 +62,9 @@ def generate_launch_description():
         DeclareLaunchArgument('calibration_file', default_value='',
                               description='Camera chain of this drone (default: config/calibration/kalibr_imucam_chain.yaml, '
                                           'else ~/vio_calib/current/kalibr_imucam_chain.yaml)'),
+        DeclareLaunchArgument('depth_mode', default_value='refine',
+                              description='f7 (the network alone) | refine (+ the refinement stage, the fleet setting) | refine4 '
+                                          '(+ refinement 4) (README "Modes")'),
         DeclareLaunchArgument('drone_params_file', default_value='',
                               description='Optional per-drone parameter file (default: config/calibration/drone_params.yaml if it exists)'),
         DeclareLaunchArgument('pointcloud_frame_id', default_value='drone_centroid',

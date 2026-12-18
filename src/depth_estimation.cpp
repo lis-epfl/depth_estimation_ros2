@@ -109,8 +109,13 @@ void DepthEstimation::DeclareParameters() {
   fov_limit_deg_ = declare_parameter<double>("lens_fov_limit_deg", 103.0);
   body_from_calib_ = declare_parameter<std::vector<double>>("body_from_calib", std::vector<double>{});
   body_mask_dir_ = declare_parameter<std::string>("body_mask_dir", "");
+  depth_mode_ = declare_parameter<std::string>("depth_mode", "refine");
+  models_dir_ = declare_parameter<std::string>("models_dir", "");
   engine_path_ = declare_parameter<std::string>("engine_path", "");
   refine_model_ = declare_parameter<std::string>("refine_model", "");
+  refine_model2_ = declare_parameter<std::string>("refine_model2", "");
+  protect_model_ = declare_parameter<std::string>("protect_model", "");
+  protect_threshold_ = declare_parameter<double>("protect_threshold", 0.0);
   disp_offset_ = declare_parameter<double>("disp_offset", 0.0);
   frame_id_ = declare_parameter<std::string>("pointcloud_frame_id", "drone_centroid");
   publish_combined_ = declare_parameter<bool>("publish_combined_pointcloud", true);
@@ -136,8 +141,11 @@ void DepthEstimation::Load() {
   if (theta_max_.size() != 4) throw std::runtime_error("lens_theta_max must have 4 values (0 = not used)");
   const std::string share = ament_index_cpp::get_package_share_directory("depth_estimation_ros2");
   if (calibration_file_.empty()) calibration_file_ = share + "/config/calibration/kalibr_imucam_chain.yaml";
-  if (engine_path_.empty()) engine_path_ = share + "/models/f7_b224_s2d.plan";
-  if (!refine_model_.empty() && refine_model_[0] != '/') refine_model_ = share + "/models/" + refine_model_;
+  const std::string models = models_dir_.empty() ? share + "/models" : models_dir_;
+  if (engine_path_.empty()) engine_path_ = models + "/" + F7Pipeline::EngineFileForMode(depth_mode_);
+  if (!refine_model_.empty() && refine_model_[0] != '/') refine_model_ = models + "/" + refine_model_;
+  if (!refine_model2_.empty() && refine_model2_[0] != '/') refine_model2_ = models + "/" + refine_model2_;
+  if (!protect_model_.empty() && protect_model_[0] != '/') protect_model_ = models + "/" + protect_model_;
 
   CalibOptions co;
   for (int k = 0; k < 4; ++k) co.theta_max[k] = theta_max_[k];
@@ -177,7 +185,24 @@ void DepthEstimation::Load() {
   F7Pipeline::Options po;
   po.engine_path = engine_path_;
   po.refine_model = refine_model_;
+  po.refine_model2 = refine_model2_;
+  po.protect_model = protect_model_;
+  po.protect_thr = static_cast<float>(protect_threshold_);
   po.disp_offset = static_cast<float>(disp_offset_);
+  std::string merr;
+  if (depth_mode_ == "refine4") {   // the shipped configs set refine_model (mode refine's stage): say what is not used, no warning
+    std::string unused;
+    if (!refine_model_.empty()) unused += " refine_model";
+    if (!refine_model2_.empty()) unused += " refine_model2";
+    if (!protect_model_.empty()) unused += " protect_model";
+    if (protect_threshold_ != 0.0) unused += " protect_threshold";
+    if (disp_offset_ != 0.0) unused += " disp_offset";
+    if (!unused.empty())
+      RCLCPP_INFO(get_logger(), "depth_mode refine4 uses its own files and settings; not used:%s", unused.c_str());
+  }
+  if (!F7Pipeline::ApplyMode(&po, depth_mode_, models, &merr)) throw std::runtime_error(merr);
+  RCLCPP_INFO(get_logger(), "Depth mode: %s (%s)", depth_mode_.c_str(),
+              depth_mode_ == "f7" ? "the network alone" : depth_mode_ == "refine" ? "network + refinement stage" : "network + refinement 4");
   pipe_ = std::make_unique<F7Pipeline>(po, rig_);
   if (gpu_pre_) pipe_->EnableGpuPieces(rig_, keep);
   RCLCPP_INFO(get_logger(), "%s", pipe_->Describe().c_str());

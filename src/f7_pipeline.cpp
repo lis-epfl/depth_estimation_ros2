@@ -16,8 +16,10 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "depth_estimation_ros2/band_stop.h"
 #include "depth_estimation_ros2/fine_refine.h"
 #include "depth_estimation_ros2/fisheye_pieces.h"
+#include "depth_estimation_ros2/side_choice.h"
 #include "depth_estimation_ros2/sph_fused.h"
 
 namespace depth_estimation {
@@ -160,6 +162,12 @@ struct F7Pipeline::Impl {
   void* h = nullptr;             // kernel handles
   void* hf = nullptr;
   void* refine = nullptr;        // fine refinement stage (null = off)
+  void* refine2 = nullptr;       // R28 cascade: second stage, applied after the first (null = off)
+  void* side = nullptr;          // round 34, refinement 4: the side choice (src/side_choice.cu; null = off)
+  void* bstop = nullptr;         // round 34, refinement 4: the band-stop of the correction (src/band_stop.cu; null = off)
+  bool seg = false;                                  // refinement 4: the same-surface window lookup is on
+  cudaStream_t side_st = nullptr;                    // refinement 4: the protection detector's stream (forked after the head,
+  cudaEvent_t side_fork = nullptr, side_join = nullptr;   // joined before the side choice's decision)
   std::map<std::string, std::pair<void*, size_t>> dev;  // device buffers by name
   std::vector<void*> pinned;
   float* h_q = nullptr;
@@ -205,6 +213,12 @@ struct F7Pipeline::Impl {
     if (h) sph_destroy(h);
     if (hf) sph_destroy(hf);
     if (refine) frf_destroy(refine);
+    if (refine2) frf_destroy(refine2);
+    if (side) sc_destroy(side);
+    if (side_fork) cudaEventDestroy(side_fork);
+    if (side_join) cudaEventDestroy(side_join);
+    if (side_st) cudaStreamDestroy(side_st);
+    if (bstop) bs_destroy(bstop);
     for (auto& kv : dev) cudaFree(kv.second.first);
     for (void* p : pinned) cudaFreeHost(p);
     if (stream) cudaStreamDestroy(stream);
@@ -306,7 +320,69 @@ F7Pipeline::F7Pipeline(const Options& opt, const RigCalib& rig) : impl_(new Impl
       m.Alloc("disp_net", ng * 4);
       m.Alloc("disp_ref", ng * 4);
     }
-  }
+    if (!opt.refine_model2.empty()) {  // R28 cascade: the second stage (own workspace), run after the first on its output
+      std::ifstream rf2(opt.refine_model2, std::ios::binary);
+      if (!rf2) throw std::runtime_error("cannot open the second refinement weights " + opt.refine_model2);
+      const std::vector<char> rb2((std::istreambuf_iterator<char>(rf2)), std::istreambuf_iterator<char>());
+      const size_t wsb2 = frf_workspace_bytes(rb2.data(), rb2.size(), m.g.RH, m.g.RW, 4);
+      if (wsb2 == 0) throw std::runtime_error("refinement weights " + opt.refine_model2 + ": " + frf_last_error());
+      m.refine2 = frf_create(rb2.data(), rb2.size(), m.Alloc("refine_ws2", wsb2), wsb2, m.g.RH, m.g.RW, 4);
+      if (!m.refine2) throw std::runtime_error("second refinement stage: " + std::string(frf_last_error()));
+    }
+    if (!opt.side_model.empty()) {   // round 34, refinement 4: the side choice (needs this stage file and the protection detector)
+      if (opt.protect_model.empty()) throw std::runtime_error("side_model (refinement 4) needs protect_model (the protection detector)");
+      if (m.refine2) throw std::runtime_error("side_model (refinement 4) runs one stage only (no refine_model2)");
+      if (!opt.gate) throw std::runtime_error("side_model (refinement 4) needs the head's gate on");
+      std::ifstream sf(opt.side_model, std::ios::binary);
+      if (!sf) throw std::runtime_error("cannot open the side-choice weights " + opt.side_model + " (make them with scripts/export_side.py)");
+      const std::vector<char> sb((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+      if (sc_create(sb.data(), sb.size(), rb.data(), rb.size(), 4, m.g.RH, m.g.RW, &m.side) != 0)
+        throw std::runtime_error("side choice " + opt.side_model + ": " + sc_last_error());
+      float gr = 0.f, gd = 0.f, gl = 0.f, mthr = 0.f, vthr = 0.f;
+      sc_settings(m.side, &gr, &gd, &gl, &mthr, &vthr);
+      if (std::fabs(gr - opt.gate_ratio) > 1e-6f || std::fabs(gd - opt.gate_diff) > 1e-6f || std::fabs(gl - opt.gate_live) > 1e-9f)
+        throw std::runtime_error("side choice " + opt.side_model + ": trained for another head gate");
+      if (opt.protect_thr > 0.f && std::fabs(opt.protect_thr - mthr) > 1e-6f)
+        throw std::runtime_error("side_model (refinement 4) sets the protection threshold itself (" + std::to_string(mthr) +
+                                 "): leave protect_threshold at 0");
+      if (opt.side_features && sc_keep_features(m.side, 1) != 0) throw std::runtime_error(std::string("side choice: ") + sc_last_error());
+      Check(cudaStreamCreateWithFlags(&m.side_st, cudaStreamNonBlocking), "cudaStreamCreate (side)");
+      Check(cudaEventCreateWithFlags(&m.side_fork, cudaEventDisableTiming), "cudaEventCreate");
+      Check(cudaEventCreateWithFlags(&m.side_join, cudaEventDisableTiming), "cudaEventCreate");
+    }
+    if (!opt.protect_model.empty()) {  // R30: the learned protection mask, on the FIRST stage only (a second stage keeps the full rule:
+                                       // masking both passes loses thin structures, round 30 DEV)
+      std::ifstream pf(opt.protect_model, std::ios::binary);
+      if (!pf) throw std::runtime_error("cannot open the protection detector " + opt.protect_model + " (make it with scripts/export_protect.py)");
+      const std::vector<char> pb((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+      const size_t wsp = frf_protect_bytes(pb.data(), pb.size(), m.g.RH, m.g.RW, 4);
+      if (wsp == 0) throw std::runtime_error("protection detector " + opt.protect_model + ": " + frf_last_error());
+      float thr = opt.protect_thr, vthr = 0.f;
+      if (m.side) sc_settings(m.side, nullptr, nullptr, nullptr, &thr, &vthr);   // refinement 4: the .fsc's thresholds
+      if (frf_set_protect(m.refine, pb.data(), pb.size(), thr, m.Alloc("protect_ws", wsp), wsp) != 0)
+        throw std::runtime_error("protection detector: " + std::string(frf_last_error()));
+      if (m.side && frf_protect_external(m.refine, vthr) != 0)   // refinement 4: run densely before the side choice, two masks
+        throw std::runtime_error("protection detector (refinement 4): " + std::string(frf_last_error()));
+    }
+    if (opt.band_stop) {             // round 34, refinement 4: band-stop of the correction (round 31 form te 0.04, ws 0.10, py 4:3-2:3-2:2, hb 3)
+      const int lev[6] = {4, 3, 2, 3, 2, 2};
+      if (bs_create(4, m.g.RH, m.g.RW, 0.04f, 0.10f, 3, lev, 3, &m.bstop) != 0) throw std::runtime_error(std::string("band-stop: ") + bs_last_error());
+      m.Alloc("disp_b", ng * 4);
+    }
+    if (opt.refine4_debug) {
+      m.Alloc("r4_c5", ng * 12); m.Alloc("r4_mask", ng); m.Alloc("r4_side", ng * 12); m.Alloc("r4_code", ng);
+      m.Alloc("r4_stage", ng * 4); m.Alloc("r4_pass2", ng * 4); m.Alloc("r4_bs", ng * 4);
+      if (m.side && opt.side_features) {
+        size_t fb = 0;
+        sc_debug(m.side, "feat", &fb);
+        m.Alloc("r4_feat", fb);
+      }
+    }
+  }  // (refine_model2 without refine_model: ignored, the pipeline runs without any stage; noted in Describe())
+  // round 34, refinement 4's window lookup (with a stage only: without refine_model every refinement-4 option is ignored, as
+  // protect_model is, and noted in Describe())
+  m.seg = m.refine && opt.seg_ratio > 0.f;
+  if (m.seg) m.Alloc("seg_ws", sph_fuse_seg_bytes(m.h));
 
   std::ostringstream s;
   s << "F7 engine " << opt.engine_path << " (" << blob.size() / (1 << 20) << " MiB), grid " << m.g.RH << "x" << m.g.RW << " (rendered " << m.g.RHF
@@ -314,11 +390,51 @@ F7Pipeline::F7Pipeline(const Options& opt, const RigCalib& rig) : impl_(new Impl
     << ", windows " << m.g.H << "x" << m.g.WIN << ", gate " << (opt.gate ? "on" : "off") << ", blend " << (opt.blend ? "on" : "off") << ", fill "
     << opt.fill_radius;
   if (m.refine) s << "; " << frf_describe(m.refine) << " [" << opt.refine_model << "]";
+  if (m.refine2) s << "; then " << frf_describe(m.refine2) << " [" << opt.refine_model2 << "]";
+  if (!m.refine && !opt.refine_model2.empty()) s << "; second stage " << opt.refine_model2 << " IGNORED (no first stage)";
+  if (m.refine && !opt.protect_model.empty()) s << " [protection: " << opt.protect_model << (m.refine2 ? ", first stage only]" : "]");
+  if (!m.refine && !opt.protect_model.empty()) s << "; protection detector " << opt.protect_model << " IGNORED (no stage)";
+  if (m.side) s << "; REFINEMENT 4: " << sc_describe(m.side) << " [" << opt.side_model << "]";
+  if (m.refine && opt.pass2_tau > 0.f) s << "; second smoothing pass tau " << opt.pass2_tau;
+  if (m.bstop) s << "; band-stop of the correction";
+  if (m.seg) s << "; same-surface window lookup (ratio " << opt.seg_ratio << ")";
+  if (!m.refine && (!opt.side_model.empty() || opt.pass2_tau > 0.f || opt.band_stop || opt.seg_ratio > 0.f))
+    s << "; refinement-4 options IGNORED (no stage)";
   if (opt.disp_offset != 0.f) s << "; disparity offset " << opt.disp_offset << " px";
   m.description = s.str();
 }
 
 F7Pipeline::~F7Pipeline() = default;
+
+bool F7Pipeline::ApplyMode(Options* o, const std::string& mode, const std::string& dir, std::string* err) {
+  auto path = [&](const char* f) { return dir.empty() ? std::string(f) : dir + "/" + f; };
+  if (mode == "f7") {
+    o->refine_model.clear(); o->refine_model2.clear(); o->protect_model.clear(); o->side_model.clear();
+    o->pass2_tau = 0.f; o->band_stop = false; o->seg_ratio = 0.f;
+    return true;
+  }
+  if (mode == "refine") {
+    if (o->refine_model.empty()) o->refine_model = path("f7_refine_r26_fast.frf");
+    o->side_model.clear(); o->pass2_tau = 0.f; o->band_stop = false; o->seg_ratio = 0.f;
+    return true;
+  }
+  if (mode == "refine4") {
+    o->refine_model = path("f7_refine_r28_xsm65_p1.frf");
+    o->refine_model2.clear();
+    o->protect_model = path("f7_protect_r30.fpd");
+    o->protect_thr = 0.f;
+    o->side_model = path("f7_side_r33.fsc");
+    o->pass2_tau = 0.15f; o->pass2_sigma = 1.5f;
+    o->band_stop = true;
+    o->seg_ratio = 1.1f;
+    o->disp_offset = 0.f;
+    return true;
+  }
+  if (err) *err = "unknown depth mode \"" + mode + "\" (f7, refine or refine4)";
+  return false;
+}
+
+std::string F7Pipeline::EngineFileForMode(const std::string& mode) { return mode == "refine4" ? "f7_b224_s2d_t6s.plan" : "f7_b224_s2d.plan"; }
 
 uint8_t* F7Pipeline::AllocPieces() { return static_cast<uint8_t*>(impl_->Pinned(4 * PiecePreprocessor::PieceBytes())); }
 
@@ -462,21 +578,80 @@ F7Pipeline::Output F7Pipeline::RunAny(const uint8_t* host, bool images, bool bgr
     if (marks) mark(&T.rectify_ms);
     if (!m.context->enqueueV3(st)) throw std::runtime_error("TensorRT: enqueueV3 failed");
     if (marks) mark(&T.engine_ms);
-    SphCheck(sph_d2s(m.h, m.D("logit"), m.D("x3"), m.opt.gate_ratio, m.opt.gate_diff, m.opt.gate_live, m.opt.gate ? 1 : 0, m.D("disp"), m.D("occ"),
-                     m.D("conf"), st), "sph_d2s");
-    if (marks) mark(&T.head_ms);
+    const size_t db = static_cast<size_t>(4) * m.g.RH * m.g.RW * 4;
+    auto dbg = [&](const char* name, const void* src, size_t bytes, size_t off) {
+      Check(cudaMemcpyAsync(static_cast<char*>(m.D(name)) + off, src, bytes, cudaMemcpyDeviceToDevice, st), "debug copy");
+    };
+    if (m.side) {   // round 34, refinement 4: side-mass head, dense protection detector, side choice
+      if (sc_head(m.side, m.D("logit"), m.D("x3"), m.D("vl"), m.opt.disp_offset, m.D("disp"), m.D("occ"), m.D("conf"), st) != 0)
+        throw std::runtime_error(std::string("sc_head: ") + sc_last_error());
+      if (marks) mark(&T.head_ms);
+      if (m.opt.refine4_debug) { dbg("r4_c5", m.D("disp"), db, 0); dbg("r4_c5", m.D("occ"), db, db); dbg("r4_c5", m.D("conf"), db, 2 * db); }
+      {   // the protection detector on its own stream while the side choice's inputs are computed (an error still joins: graph capture)
+        struct Join {
+          cudaStream_t a, b;
+          cudaEvent_t ev;
+          bool on = false;
+          ~Join() { if (on) { cudaEventRecord(ev, b); cudaStreamWaitEvent(a, ev, 0); } }
+        } jn{st, m.side_st, m.side_join};
+        Check(cudaEventRecord(m.side_fork, st), "side fork");
+        Check(cudaStreamWaitEvent(m.side_st, m.side_fork, 0), "side fork");
+        jn.on = true;
+        if (frf_detect(m.refine, m.D("lr"), m.D("vl"), m.D("vr"), m.D("disp"), m.D("occ"), m.D("conf"), sc_detector_tiles(m.side), m.side_st) != 0)
+          throw std::runtime_error(std::string("frf_detect: ") + frf_last_error());
+        if (sc_features(m.side, m.D("logit"), m.D("x3"), m.D("lr"), m.D("vr"), m.D("vr_fine"), st) != 0)
+          throw std::runtime_error(std::string("sc_features: ") + sc_last_error());
+        jn.on = false;
+        Check(cudaEventRecord(m.side_join, m.side_st), "side join");
+        Check(cudaStreamWaitEvent(st, m.side_join, 0), "side join");
+      }
+      if (sc_decide(m.side, frf_protect_mask(m.refine), m.opt.disp_offset, m.D("disp"), m.D("occ"), m.D("conf"), st) != 0)
+        throw std::runtime_error(std::string("sc_decide: ") + sc_last_error());
+      if (m.opt.refine4_debug) {
+        dbg("r4_mask", frf_protect_mask(m.refine), db / 4, 0);
+        dbg("r4_side", m.D("disp"), db, 0); dbg("r4_side", m.D("occ"), db, db); dbg("r4_side", m.D("conf"), db, 2 * db);
+        dbg("r4_code", sc_debug(m.side, "code", nullptr), db / 4, 0);
+        if (m.opt.side_features) {
+          size_t fb = 0;
+          const void* fp = sc_debug(m.side, "feat", &fb);
+          dbg("r4_feat", fp, fb, 0);
+        }
+      }
+      if (marks) mark(&T.side_ms);
+    } else {
+      SphCheck(sph_d2s(m.h, m.D("logit"), m.D("x3"), m.opt.gate_ratio, m.opt.gate_diff, m.opt.gate_live, m.opt.gate ? 1 : 0, m.D("disp"), m.D("occ"),
+                       m.D("conf"), st), "sph_d2s");
+      if (marks) mark(&T.head_ms);
+    }
     if (m.refine) {  // fine refinement of disp in place (between the head and the warp's row snap)
-      const size_t db = static_cast<size_t>(4) * m.g.RH * m.g.RW * 4;
       if (m.opt.refine_debug) Check(cudaMemcpyAsync(m.D("disp_net"), m.D("disp"), db, cudaMemcpyDeviceToDevice, st), "debug copy");
+      if (m.bstop) Check(cudaMemcpyAsync(m.D("disp_b"), m.D("disp"), db, cudaMemcpyDeviceToDevice, st), "band-stop input copy");
       if (frf_run(m.refine, m.D("lr"), m.D("vl"), m.D("vr"), m.D("disp"), m.D("occ"), m.D("conf"), st) != 0)
         throw std::runtime_error(std::string("frf_run: ") + frf_last_error());
+      if (m.refine2 && frf_run(m.refine2, m.D("lr"), m.D("vl"), m.D("vr"), m.D("disp"), m.D("occ"), m.D("conf"), st) != 0)   // R28 cascade
+        throw std::runtime_error(std::string("frf_run (second stage): ") + frf_last_error());
+      if (m.opt.refine4_debug && m.side) dbg("r4_stage", m.D("disp"), db, 0);
+      if (m.opt.pass2_tau > 0.f &&   // round 34, refinement 4: the second, network-free smoothing pass on the stage's output
+          frf_smooth_pass(m.refine, m.opt.pass2_tau, m.opt.pass2_sigma, 2, m.D("vl"), m.D("disp"), st) != 0)
+        throw std::runtime_error(std::string("frf_smooth_pass: ") + frf_last_error());
+      if (m.opt.refine4_debug && m.side) dbg("r4_pass2", m.D("disp"), db, 0);
+      if (m.bstop && bs_run(m.bstop, static_cast<const float*>(m.D("disp_b")), static_cast<const unsigned char*>(m.D("vl")),
+                            static_cast<float*>(m.D("disp")), st) != 0)   // round 34, refinement 4: band-stop of the correction
+        throw std::runtime_error(std::string("bs_run: ") + bs_last_error());
+      if (m.opt.refine4_debug && m.side) dbg("r4_bs", m.D("disp"), db, 0);
       if (m.opt.refine_debug) Check(cudaMemcpyAsync(m.D("disp_ref"), m.D("disp"), db, cudaMemcpyDeviceToDevice, st), "debug copy");
       if (marks) mark(&T.refine_ms);
     }
     SphCheck(sph_warp(m.h, m.D("disp"), m.D("vl"), m.D("dr"), m.D("wr"), st), "sph_warp");
     if (marks) mark(&T.warp_ms);
-    SphCheck(sph_fuse2(m.h, m.D("disp"), m.D("dr"), m.D("vl"), m.D("vr"), m.D("wr"), m.D("occ"), m.D("conf"), m.D("q"), m.D("ok"), m.D("tr"),
-                       m.opt.blend ? 1 : 0, m.opt.fill_radius, st), "sph_fuse2");
+    if (m.seg) {   // round 34, refinement 4: the same-surface window lookup (blend rule)
+      if (!m.opt.blend) throw std::runtime_error("seg_ratio (refinement 4) needs the blend merge");
+      SphCheck(sph_fuse_seg(m.h, m.D("disp"), m.D("dr"), m.D("vl"), m.D("vr"), m.D("wr"), m.D("occ"), m.D("conf"), m.D("q"), m.D("ok"), m.D("tr"),
+                            m.opt.seg_ratio, m.opt.fill_radius, m.D("seg_ws"), st), "sph_fuse_seg");
+    } else {
+      SphCheck(sph_fuse2(m.h, m.D("disp"), m.D("dr"), m.D("vl"), m.D("vr"), m.D("wr"), m.D("occ"), m.D("conf"), m.D("q"), m.D("ok"), m.D("tr"),
+                         m.opt.blend ? 1 : 0, m.opt.fill_radius, st), "sph_fuse2");
+    }
     if (marks) mark(&T.merge_ms);
   };
 

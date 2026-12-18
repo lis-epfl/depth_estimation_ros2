@@ -36,11 +36,25 @@ depth_estimation_node:
     # body_from_calib: [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, 0.0, 0.0, 1.0]
 
     # ---------------------------------------------------------------------------------------------- network
-    # TensorRT engine built on this machine by scripts/download_models.py (or scripts/build_engine.py).
-    # Default (set by the launch file): <package>/models/f7_b224_s2d.plan
+    # Depth MODE (README "Modes"): what runs after the cameras. Set by the launch argument depth_mode (default "refine"), NOT in this
+    # file: an entry here would win over the launch argument (as for pointcloud_frame_id). For one drone it may go into
+    # config/calibration/drone_params.yaml.
+    #   "f7"      the F7 network alone (no refinement stage): 36.4 ms of GPU per set on the Orin NX at 612 MHz.
+    #   "refine"  F7 + the fine refinement stage refine_model below (default f7_refine_r26_fast.frf): 38.4 ms. The fleet setting.
+    #   "refine4" F7 + refinement 4 (round 33's method: a learned choice of the foreground / background side at F7's upsampling head
+    #             with a thin-structure veto, the round-28 stage with the learned protection mask of its rule, a second smoothing pass,
+    #             a band-stop of the stage's correction and a same-surface window lookup), with its own engine
+    #             models/f7_b224_s2d_t6s.plan (made by scripts/download_models.py). 43.1 ms at 612 MHz: it does NOT keep 25 Hz at the
+    #             fleet's 612 MHz GPU cap (the node publishes 24 of 25 sets per second); 29.8 ms at 918 MHz. Development sets on the Orin, pixels off by more
+    #             than 10 %: 0.3-7 m 4.72 % (refine 5.13 %), 8-12 m 9.14 % (refine 10.23 %); thin / wire / line detection better or
+    #             equal. Its files and settings are fixed (refine_model / refine_model2 / protect_model / disp_offset are not used).
+    # depth_mode: "refine"
+
+    # TensorRT engine built on this machine by scripts/download_models.py (or scripts/build_engine.py). Default: the depth mode's engine
+    # in the models folder (the launch file passes <package>/models): f7_b224_s2d.plan (f7, refine) or f7_b224_s2d_t6s.plan (refine4).
     # engine_path: "/absolute/path/f7_b224_s2d.plan"
 
-    # Learned fine refinement stage (README "Fine refinement stage"): refines the disparity on the native 4.4 px/deg image pair after the
+    # Learned fine refinement stage of depth mode "refine" (README "Fine refinement stage"): refines the disparity on the native 4.4 px/deg image pair after the
     # network. Round-26 weights (f7_refine_r26_fast.frf, the default since 2026-12-08; a version-4 weights file, read by this package's
     # round-26 build only): the round-25 stage with its similarities computed on every second row and its head on 2 x 1 pixel blocks
     # (two 3x3 layers, 32 wide, the second dilated), trained on from the round-25 weights with the TensorRT engine's disparity offset
@@ -55,6 +69,9 @@ depth_estimation_node:
     # <package>/models or an absolute path; "" = off (exactly the pipeline without the stage).
     # CC BY-NC 4.0 weights.
     refine_model: "f7_refine_r26_fast.frf"
+    # Optional SECOND refinement pass of mode "refine" (round 28): the stage run again on the first pass's output with its own weights
+    # file (each pass moves the disparity by at most 1.5 grid px); needs refine_model; "" = off. None is shipped. CC BY-NC 4.0 weights.
+    # refine_model2: ""
 
     # Correction of the TensorRT engine's constant disparity offset against the network it was built from (grid px, added to every
     # disparity > 0). The shipped Orin engine reads 0.0165 px low (+0.9 % range at 10 m); 0.0165 removes that bias and gives 0.2 points
@@ -63,6 +80,13 @@ depth_estimation_node:
     # the round-25 and round-26 weights (f7_refine_r25*.frf, f7_refine_r26*.frf, the default included) remove the offset themselves
     # (keep this off with them).
     # disp_offset: 0.0165
+
+    # Learned protection mask for the refinement stage's rule in mode "refine" (round 30; README "Protection mask"; part of mode
+    # "refine4"): restricts the stage's edge rule to the pixels near thin structures. Needs a refine_model with the rule it was trained
+    # for: "f7_refine_r28_xsm65_p1.frf" (with the shipped default the node stops at startup and says so). "" = off. CC BY-NC 4.0 weights.
+    # protect_model: "f7_protect_r30.fpd"
+    # Threshold on the mask's probability; 0 = the file's own (0.10).
+    # protect_threshold: 0.0
 
     # Blur and resample the fisheye images on the GPU (true, recommended: about 1 ms of GPU time instead of about 25 ms of four CPU
     # cores on the Orin NX) or on the CPU with OpenCV (false).

@@ -1,6 +1,7 @@
 # TensorRT engines are built per machine (scripts/download_models.py); never commit them
 models/*.plan
 !models/f7_b224_s2d.orin_trt10.3.plan
+!models/f7_b224_s2d_t6s.orin_trt10.3.plan
 models/*.plan.json
 models/*.plan.tmp
 models/*.timing.cache

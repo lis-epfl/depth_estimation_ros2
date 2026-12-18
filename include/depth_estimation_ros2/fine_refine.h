@@ -93,6 +93,12 @@ const char* frf_last_error(void);
 // block; frf_s2dt_kernel<2, 2, mid, 32>, for mid 16 the S2D 2 x 2 head's own): four launches + the copy per set. Builds before this
 // head (extension float 5 must be 0, 1 or 2 there) refuse such a file, as do the builds before round 26 (version 4) and a
 // -DFRF_LATTICE=0 build.
+// Round 27 (weights-file VERSION 5, header int 0 = 5; scripts/export_refine.py --value-smoothing): the version-4 layout (extension,
+// any head form) with VALUE smoothing: header float 5 (smt) < 0 = the corrected map v = d0 + c is averaged over the window taps j with
+// |v_j - v_i| <= |smt| max(v_i, 1e-3) (Gaussian sms), guided by itself, instead of the correction c guided by F7's disparity; the
+// no-decrease test then acts on the result as before. A version-5 file needs smt < 0 and r > 0; smt < 0 in a version-1..4 file is
+// refused, and builds before round 27 refuse version 5 (they would run smt < 0 as a correction smoothing without taps, i.e. no
+// refinement). frf_set_smooth with smt < 0 selects the value smoothing for any file.
 // Build: src/fine_refine.cu (the stage and every kernel the source had before round 26: their machine code is unchanged) +
 // src/fine_refine_lat.cu (the same source compiled as a second unit: the lattice / block kernels and the kernels of the ctx2 form
 // 16/32/2/0, with or without a lattice). One unit instead: -DFRF_LATTICE=1 (everything in src/fine_refine.cu; three ctx2 kernels then
@@ -126,12 +132,48 @@ const char* frf_describe(void* h);
 // disparity spread over dky x dkx exceeds deg x its max; a version-3 file's protection fraction applies to that test and is kept).
 // Lattice mode (version-4 file with a lattice): smr 1..4 (0 is refused: the smoothing brings the lattice correction to every pixel).
 // Block head / S2D block head / row-lattice S2D head: smr 1..3 (0 is refused: these head kernels write the raw correction only).
+// Round 27: smt < 0 = VALUE smoothing (see version 5 above).
 // Call at setup (not during a capture).
 int frf_set_smooth(void* h, int smr, float sms, float smt, float deg, int dky, int dkx);
 
 // Overrides the edge guard of the blob (geg <= 0: guard off; window gky x gkx, odd, <= 15). Call at setup (not during a capture).
 // Lattice mode / block head / S2D block head / row-lattice S2D head: the guard is never evaluated; 0 < geg < 1 is refused.
 int frf_set_guard(void* h, float geg, int gky, int gkx);
+
+// Round 30: LEARNED PROTECTION MASK of the no-decrease rule (work/design_r30/learn/thin_det30.py, a .fpd file from
+// scripts/export_protect.py: 3x3 (12 -> 8), 3x3 dilation 2, 3x3 dilation 4, 3x3, 1x1 (8 -> 1), ReLUs). frf_set_protect makes frf_run
+// compute, from the set's own disp (before the stage changes it), conf, occ, vl and the grey fine left image, a per-pixel mask
+// sigmoid(logit) > thr (thr <= 0: the file's default) and the smoothing then drops a negative average only where the rule's tests hold
+// AND the mask is set (thin structures stay protected, other edge pixels may move). One more launch per set. Needs the smoothing with
+// the rule on (smr > 0, deg > 0) and no lattice (the dense smoothing kernels: block / S2D heads and files without a lattice). The
+// workspace (frf_protect_bytes; caller-owned, as frf_create's) holds the detector's weights and the mask [runs, H, W] uint8.
+// frf_share_protect(h, src): h reads src's mask (a cascade's second stage: the mask of the F7 disparity, computed by the first stage's
+// frf_run, which must run before h's on the same stream) and runs no detector. Without either call: no mask, outputs as before.
+// frf_run_part part 6 = the detector kernel alone (it is also part of parts 0 and 2). Call at setup (not during a capture).
+// The detector's candidate test is the rule deg 0.3 / prot 0.65 / window 5 x 9 (.fpd header words 9 - 12): frf_set_protect refuses a
+// stage whose rule differs (its mask is valid only at its own candidates), a second call on the same handle and an .fpd with
+// non-finite weights; while a mask is attached frf_set_smooth cannot change the rule. The mask is 1 (= the rule as without the mask)
+// before the detector's first run, in tiles without a candidate and where its output is not a number. frf_share_protect refuses
+// h == src, an h that already has a mask, and a different rule; h reads src's mask buffer as attached at this call.
+size_t frf_protect_bytes(const void* blob, size_t blob_bytes, int H, int W, int runs);
+int frf_set_protect(void* h, const void* blob, size_t blob_bytes, float thr, void* ws, size_t ws_bytes);
+int frf_share_protect(void* h, void* src);
+// Round 34 (refinement 4, src/side_choice.cu): the protection detector run DENSELY by the caller before the stage. frf_protect_external
+// (once, after frf_set_protect) turns the handle's own detector run off; frf_detect then computes, on the given disp / occ / conf / vl and
+// the left fine image of lr, on the tiles with a rule candidate and the tiles force_tiles marks (u8 [runs][rows][cols] of frf_det_tiles'
+// tile size, index (run * rows + tile row) * cols + tile column), two masks in one byte per pixel of the handle's mask
+// (frf_protect_mask): bit 0 = sigmoid > the frf_set_protect threshold (the stage's rule mask, as before), bit 1 = sigmoid > veto_thr;
+// other tiles get 1. The next frf_run uses it.
+int frf_protect_external(void* h, float veto_thr);
+int frf_detect(void* h, const void* lr, const void* vl, const void* vr, const void* disp, const void* occ, const void* conf,
+               const void* force_tiles, void* stream);
+void frf_det_tiles(int* rows, int* cols);
+const void* frf_protect_mask(void* h);
+// Round 34 (refinement 4: round 31's second smoothing pass, design_r31/learn/plugin_wsm31b.py): on the stage's OUTPUT (disp, after
+// frf_run), without a network: every reference-valid pixel with a finite disparity > 0 is smoothed with the stage's value smoothing (taps
+// = those pixels, Gaussian sigma x the value test |v_j - v_i| <= tau v_i, radius 2) and the stage file's no-decrease rule WITHOUT the
+// protection mask, then max(d + c, 0); other pixels unchanged. Needs a stage without a lattice and with the 5 x 9 rule.
+int frf_smooth_pass(void* h, float tau, float sigma, int radius, const void* vl, void* disp, void* stream);
 
 // One set. lr: the engine input, fp16 [2 * runs, H/2, W/2, 48] (views 0..runs-1 = left / reference images, runs..2 runs-1 = right
 // images; fine pixel (y, x), colour ch at cell (y/4, x/4), channel ch*16 + (y%4)*4 + (x%4); value v*2/255 - 1); vl / vr uint8
@@ -146,7 +188,8 @@ int frf_run(void* h, const void* lr, const void* vl, const void* vr, void* disp,
 // buffers), part 2 = head and update (reads them; disp in place); part 0 = both (= frf_run); part 3 = the aggregated-cue kernel alone
 // (reads and writes z after a part-1 pass; nothing for models without aggregated cues). Round 26: part 4 = the head kernel alone
 // (after a part-1 pass; with the smoothing on it writes the internal raw correction only), part 5 = the smoothing kernel + the copy
-// alone (after parts 1 and 4; nothing with the smoothing off); parts 4 + 5 = part 2.
+// alone (after parts 1 and 4; nothing with the smoothing off); parts 4 + 5 = part 2 without the round-30 protection detector (it
+// runs in parts 0, 2 and 6 only: after parts 1, 4, 5 the smoothing reads the mask of the last set it ran on).
 int frf_run_part(void* h, int part, const void* lr, const void* vl, const void* vr, void* disp, const void* occ, const void* conf,
                  void* stream);
 

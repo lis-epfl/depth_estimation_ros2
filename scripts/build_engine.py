@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Build the TensorRT engine of the F7 depth network on THIS machine (engines are specific to the GPU model and the TensorRT version).
 
-    python3 scripts/build_engine.py                 # models/f7_b224_s2d.onnx -> models/f7_b224_s2d.plan
+    python3 scripts/build_engine.py                 # models/f7_b224_s2d.onnx -> models/f7_b224_s2d.plan (depth modes f7, refine)
+    python3 scripts/build_engine.py --scope t6s     # -> models/f7_b224_s2d_t6s.plan (depth mode refine4)
     python3 scripts/build_engine.py --precision fp16 --force
 
---precision mixed (default): the deployed recipe for the Jetson Orin NX. The stem and the transformer run in FP16; the feature pyramid, fusion,
+--precision mixed (default): the deployed recipe for the Jetson Orin NX. The stem and the transformer run in FP16 (with --scope t6s, the engine
+  of depth mode refine4, they may use INT8 too); the feature pyramid, fusion,
   context, initial-disparity, refiner and head layers may run in INT8 with the calibration ranges shipped in models/f7_b224_s2d.calib.cache
   (made with TensorRT 10.3 on an Orin NX from 200 training-distribution image sets). A few layers listed in *.fp16_layers.txt stay FP16 and the
   refiner's last convolution keeps an unquantised output (*.float_out_layers.txt). About 34 ms per four-camera set on an Orin NX at 612 MHz.
@@ -26,7 +28,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS = os.path.join(os.path.dirname(HERE), 'models')
 NAME = 'f7_b224_s2d'
 GROUPS = ('cnn_backbone', 'feat_pyramid', 'transformer', 'feat_fusion_layer', 'ctx_feat', 'disp_init', 'refiner', 'up_head')
-INT8_SCOPE = ('feat_pyramid', 'feat_fusion_layer', 'ctx_feat', 'disp_init', 'refiner', 'up_head')
+# groups whose layers may run in INT8 (mixed precision), per engine scope: "default" = the engine of the f7 / refine modes (stem and
+# transformer FP16); "t6s" (round 27) = every group, the FP16 pins of *.fp16_layers.txt still apply: 1.3 ms faster on an Orin NX at
+# 612 MHz, the engine of depth mode refine4 (models/f7_b224_s2d_t6s.plan)
+INT8_SCOPES = {'default': ('feat_pyramid', 'feat_fusion_layer', 'ctx_feat', 'disp_init', 'refiner', 'up_head'),
+               't6s': ('cnn_backbone', 'feat_pyramid', 'transformer', 'feat_fusion_layer', 'ctx_feat', 'disp_init', 'refiner', 'up_head')}
+ENGINE_FILE = {'default': NAME + '.plan', 't6s': NAME + '_t6s.plan'}                     # in models/, what the node loads per scope
+SHIPPED_FILE = {'default': NAME + '.orin_trt10.3.plan', 't6s': NAME + '_t6s.orin_trt10.3.plan'}   # prebuilt for Jetson Orin + TensorRT 10.3
 ONNX_MD5 = '2358b2aa2750a3b30694cee436c57e1f'
 
 
@@ -42,7 +50,7 @@ def lines(path):
     return set(x.strip() for x in open(path).read().splitlines() if x.strip())
 
 
-def build(onnx, out, precision='mixed', timing_cache=None, force=False, verbose=False, extra_fp16=()):
+def build(onnx, out, precision='mixed', timing_cache=None, force=False, verbose=False, extra_fp16=(), scope='default'):
     if os.path.exists(out) and not force:
         print(f'{out} exists (use --force to rebuild)')
         return out
@@ -148,7 +156,7 @@ def build(onnx, out, precision='mixed', timing_cache=None, force=False, verbose=
         config.set_flag(trt.BuilderFlag.PREFER_PRECISION_CONSTRAINTS)
         n_pin = n_free = n_fout = 0
         for i, l in enumerate(layers):
-            if group[i] in INT8_SCOPE and l.name not in extra:
+            if group[i] in INT8_SCOPES[scope] and l.name not in extra:
                 if l.name in fout and pinnable(l):
                     for j in range(l.num_outputs):
                         l.set_output_type(j, trt.float16)
@@ -198,6 +206,7 @@ def build(onnx, out, precision='mixed', timing_cache=None, force=False, verbose=
                         for i in range(eng.num_io_tensors)})
     except Exception as ex:  # noqa: BLE001
         info['inspect_error'] = repr(ex)[:200]
+    info.update(scope=scope)
     info.update(seconds=round(time.time() - t_start), megabytes=round(len(plan) / 2**20, 1), built=time.strftime('%Y-%m-%d %H:%M:%S'))
     json.dump(info, open(out + '.json', 'w'), indent=1)
     print(f'wrote {out} ({info["megabytes"]} MiB) in {info["seconds"]} s' + (f'; {info.get("int8_outputs")} of {info.get("engine_layers")} layers in INT8' if 'engine_layers' in info else ''))
@@ -207,7 +216,8 @@ def build(onnx, out, precision='mixed', timing_cache=None, force=False, verbose=
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--onnx', default=os.path.join(MODELS, NAME + '.onnx'))
-    ap.add_argument('--out', default=os.path.join(MODELS, NAME + '.plan'))
+    ap.add_argument('--scope', choices=tuple(INT8_SCOPES), default='default', help='INT8 scope: default (f7 / refine) or t6s (refine4)')
+    ap.add_argument('--out', default='', help='default: models/f7_b224_s2d.plan (scope default) or models/f7_b224_s2d_t6s.plan (t6s)')
     ap.add_argument('--precision', choices=('mixed', 'fp16'), default='mixed')
     ap.add_argument('--timing-cache', default=os.path.join(MODELS, NAME + '.timing.cache'), help="'' = none")
     ap.add_argument('--force', action='store_true', help='rebuild even if the engine exists')
@@ -216,7 +226,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if not os.path.exists(a.onnx):
         raise SystemExit(f'{a.onnx} not found: run scripts/download_models.py')
-    build(a.onnx, a.out, a.precision, a.timing_cache or None, a.force, a.verbose, [x for x in a.extra_fp16.split(',') if x])
+    build(a.onnx, a.out or os.path.join(MODELS, ENGINE_FILE[a.scope]), a.precision, a.timing_cache or None, a.force, a.verbose,
+          [x for x in a.extra_fp16.split(',') if x], a.scope)
 
 
 if __name__ == '__main__':

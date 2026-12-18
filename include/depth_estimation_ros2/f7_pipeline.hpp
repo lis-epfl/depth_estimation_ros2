@@ -43,7 +43,8 @@ class PiecePreprocessor {
 // ---------------------------------------------------------------------------------------------------------- GPU pipeline --
 struct F7Timing {
   double upload_ms = 0, pieces_ms = 0, rectify_ms = 0, engine_ms = 0, head_ms = 0, warp_ms = 0, merge_ms = 0, download_ms = 0, total_ms = 0;
-  double refine_ms = 0;        // fine refinement stage (0 when it is off)
+  double refine_ms = 0;        // fine refinement stage (0 when it is off; refinement 4: with its second pass and band-stop)
+  double side_ms = 0;          // refinement 4: protection detector + side choice after the head (0 when off)
 };
 
 class F7Pipeline {
@@ -60,14 +61,46 @@ class F7Pipeline {
     // disparity of the 4 runs on the native 4.4 px/deg image pair after the head, before the warp. Empty = off (the pipeline is then
     // exactly the one without the stage).
     std::string refine_model;
+    // R28 cascade: an optional SECOND stage file applied after the first one, on its output ("" = off; needs refine_model)
+    std::string refine_model2;
+    // Round 30: optional LEARNED PROTECTION MASK of the stage's no-decrease rule (a .fpd file from scripts/export_protect.py; "" = off,
+    // needs refine_model): thin structures stay protected, other edge pixels may move. The mask is computed once per set from the F7
+    // disparity; with a cascade it applies to the FIRST stage only (the second keeps the full rule). protect_thr: threshold of the detector's probability (<= 0: the file's default).
+    std::string protect_model;
+    float protect_thr = 0.f;
     bool refine_debug = false; // with the stage: keep copies of the disparity before / after it (Debug names "disp_net", "disp_ref")
     // Constant added to the head's disparity (grid px) where it is > 0, before the refinement stage and the warp: corrects the TensorRT
     // engine's systematic offset against the network it was built from (shipped Orin engine: +0.0165, measured on the development sets;
     // round 23). 0 = off (output exactly as without it).
     float disp_offset = 0.f;
+    // Round 34, REFINEMENT 4 (README "Modes"; round 33's C7): the learned side choice at the head, a .fsc file from scripts/export_side.py
+    // ("" = off). Needs refine_model = the stage file it was trained with (its encoder is the side choice's image encoder: checked) and
+    // protect_model = the protection detector. With it the head step uses the side-mass rule at gated pixels, the detector runs densely on
+    // that head output (its first mask -> the stage's rule at the .fsc's threshold, its second mask -> the side choice's veto), the side
+    // choice changes the head output at wide-gated pixels, then the stage runs.
+    std::string side_model;
+    float pass2_tau = 0.f;       // refinement 4: second, network-free smoothing pass after the stage (tau; 0 = off; refinement 4: 0.15)
+    float pass2_sigma = 1.5f;
+    bool band_stop = false;      // refinement 4: band-stop of the stage's correction (te 0.04, ws 0.10, supports 28 / 14 / 10 px, binomial 3)
+    float seg_ratio = 0.f;       // refinement 4: same-surface bilinear window lookup in the merge (ratio; 0 = the deployed nearest lookup)
+    bool refine4_debug = false;  // keep copies after the refinement-4 steps (Debug names r4_c5 [disp, occ, conf], r4_mask, r4_side
+                                 // [disp, occ, conf], r4_code, r4_stage, r4_pass2, r4_bs, r4_feat (with side_features))
+    bool side_features = false;  // refinement 4 debug: keep the side choice's 55 inputs of every wide-gated pixel (r4_feat)
   };
   F7Pipeline(const Options& opt, const RigCalib& rig);
   ~F7Pipeline();
+
+  // Round 34: the three depth MODES (README "Modes"; ROS parameter / launch argument depth_mode):
+  //   "f7"      the network alone (no refinement stage)
+  //   "refine"  + the refinement stage refine_model (default models/f7_refine_r26_fast.frf; refine_model / refine_model2 /
+  //             protect_model as given)
+  //   "refine4" refinement 4: the t6s engine (EngineFileForMode), the stage models/f7_refine_r28_xsm65_p1.frf with the protection
+  //             detector models/f7_protect_r30.fpd and the side choice models/f7_side_r33.fsc, the second smoothing pass (tau 0.15),
+  //             the band-stop and the same-surface window lookup (ratio 1.1); its files and settings are fixed (overridden here).
+  // ApplyMode sets the options of the mode (model files in models_dir); false + *err for an unknown mode.
+  static bool ApplyMode(Options* o, const std::string& mode, const std::string& models_dir, std::string* err);
+  // The engine file of a mode in models/: "f7_b224_s2d.plan" (f7, refine), "f7_b224_s2d_t6s.plan" (refine4).
+  static std::string EngineFileForMode(const std::string& mode);
   F7Pipeline(const F7Pipeline&) = delete;
   F7Pipeline& operator=(const F7Pipeline&) = delete;
 

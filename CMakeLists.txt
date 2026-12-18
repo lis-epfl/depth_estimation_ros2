@@ -63,6 +63,8 @@ add_library(f7_depth STATIC
   src/sph_fused.cu
   src/fine_refine.cu
   src/fine_refine_lat.cu
+  src/side_choice.cu
+  src/band_stop.cu
   src/fisheye_pieces.cu
   src/f7_pipeline.cpp
   src/rig_calibration.cpp
@@ -96,6 +98,8 @@ install(PROGRAMS
   scripts/build_engine.py
   scripts/make_body_masks.py
   scripts/export_refine.py
+  scripts/export_protect.py
+  scripts/export_side.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

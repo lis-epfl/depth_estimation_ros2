@@ -11,9 +11,11 @@ executable, launch files, point-cloud topic and `get_camera_info` service, so `s
   camera (2.2 px/deg, centred 8° above the horizontal, just above the propeller guard).
 - **Runtime:** one TensorRT engine and a small CUDA kernel library (rectification, head, warp, merge). No PyTorch, no ONNX Runtime,
   no PCL: the dependencies are JetPack (CUDA, TensorRT), OpenCV, yaml-cpp and ROS 2.
-- **Speed on the Orin NX** (JetPack 6.2.1, GPU at 612 MHz): 38.8 ms of GPU time per four-camera set with the refinement stage that the
-  shipped configs turn on (37.2 ms without it): 25.0 clouds per second with none skipped from 25 Hz cameras (25.9 from 30 Hz), 47 ms
-  from the arrival of the images to the published cloud. Details in [Performance](#performance).
+- **Speed on the Orin NX** (JetPack 6.2.1, GPU at 612 MHz): 38.4 ms of GPU time per four-camera set in the default depth mode `refine`
+  (the network + the refinement stage; 36.4 ms for the network alone): 25.0 clouds per second with none skipped from 25 Hz cameras,
+  47 ms from the arrival of the images to the published cloud. Details in [Performance](#performance).
+- **Three depth modes** (launch argument `depth_mode`): `f7` (the network alone), `refine` (+ the refinement stage, the default and the
+  fleet setting) and `refine4` (+ refinement 4: the most accurate, 43.1 ms per set at 612 MHz, 29.8 ms at 918 MHz). See [Modes](#modes).
 - **Accuracy** (share of pixels whose range is off by more than 10 %, lower is better):
 
   | | TartanAir test | UnrealMVS test | OmniHouse held-out | Fleet lens model |
@@ -28,6 +30,7 @@ executable, launch files, point-cloud topic and `get_camera_info` service, so `s
 
 ## Contents
 
+- [Modes](#modes)
 - [Requirements](#requirements)
 - [Installation on a drone](#installation-on-a-drone)
 - [Calibration and body masks](#calibration-and-body-masks)
@@ -40,6 +43,72 @@ executable, launch files, point-cloud topic and `get_camera_info` service, so `s
 - [What was verified](#what-was-verified)
 - [Changes from the previous package](#changes-from-the-previous-package)
 - [Troubleshooting](#troubleshooting)
+
+## Modes
+
+One launch argument, `depth_mode`, selects what runs after the cameras (default `refine`):
+
+```bash
+ros2 launch depth_estimation_ros2 depth_estimation_omninxt.launch.py pointcloud_frame_id:=nxt3 depth_mode:=refine4
+```
+
+| `depth_mode` | Pipeline | Engine | GPU per set, Orin NX at 612 MHz / 918 MHz | Off by > 10 %, 0.3-7 m / 8-12 m |
+|---|---|---|---|---|
+| `f7` | the F7 network alone | `f7_b224_s2d.plan` | 36.4 / 25.2 ms | 6.82 / 16.21 % |
+| `refine` (default) | F7 + the fine refinement stage `refine_model` (default `f7_refine_r26_fast.frf`) | `f7_b224_s2d.plan` | 38.4 / 26.5 ms | 5.13 / 10.23 % |
+| `refine4` | F7 + refinement 4 (below) | `f7_b224_s2d_t6s.plan` | 43.1 / 29.8 ms | 4.72 / 9.14 % |
+
+GPU times: `depth_offline` on the Orin NX (median per set, the whole GPU path in one CUDA graph, 2026-12-18). Accuracy: the share of
+pixels whose range is off by more than 10 % on the TartanAir development sets (`tdev` + `tdevT`), from the deployed pipeline on the
+Orin NX (each mode with its own engine). The node at 25 Hz cameras: `refine` 25.0 clouds per second at 612 MHz, none skipped, 47 ms
+from the images to the cloud; `refine4` 24.0 per second at 612 MHz (about 1 set in 25 skipped, 70 ms) and 25.0 per second at 918
+MHz (none skipped, 38 ms). **`refine4` does not keep 25 Hz at the fleet's 612 MHz GPU cap.**
+
+The mode is not set in the parameter files: an entry under the node's name there would win over the launch argument (as for
+`pointcloud_frame_id`). For one drone it may go into `config/calibration/drone_params.yaml`.
+
+### Refinement 4
+
+Round 33's method ("F7 + refinement 4" on the results page), ported to the package's CUDA kernels. In order, after the network:
+
+1. **Side choice at F7's upsampling head** (`src/side_choice.cu`, `models/f7_side_r33.fsc`). Where the head mixes cells of different
+   depth, the deployed head takes the heaviest cell. Refinement 4 takes the side (foreground or background) with the larger head
+   weight instead. Then, at the pixels where the head's cells span a depth ratio of 1.3 or more, a small network
+   (55 inputs, 32-32 hidden units, 12 kB) chooses between the background side, the foreground side and the soft mix. Its inputs are
+   the head's weights, colours, a stereo matching cost of both sides and similarities of the refinement stage's image features.
+   A change must win by a margin of 0.4. The protection detector of step 2 marks thin structures (probability above 0.5). A change
+   towards nearer is undone within 8 pixels of a marked pixel unless it wins by 0.85; a change towards farther is undone at a marked
+   pixel.
+2. **The refinement stage** `f7_refine_r28_xsm65_p1.frf` with its **protection mask** (`f7_protect_r30.fpd`, threshold 0.15, see
+   below), computed on step 1's head output.
+3. **A second smoothing pass** on the stage's output, without a network (the stage's value smoothing, tau 0.15, with its rule).
+4. **A band-stop of the correction** (`src/band_stop.cu`). Where the surroundings are smooth (no depth edge, depth range within
+   10 %), using the largest smooth window of 28, 14 or 10 pixels, the stage's correction becomes its mean over the window plus its
+   pixel-scale part. The band in between is removed.
+5. **A same-surface window lookup** in the merge (`src/sph_fused.cu`, `sph_fuse_seg`). Each window ray takes the bilinear mix of
+   the 2 × 2 grid pixels around it that lie on the nearest pixel's surface (inverse range within a factor 1.1). It keeps the nearest
+   pixel's value when fewer than two pixels qualify, or when that pixel is a local peak of the inverse range (no neighbour nearer).
+
+Refinement 4's files and settings are fixed: `refine_model`, `refine_model2`, `protect_model`, `protect_threshold` and
+`disp_offset` are not used in this mode. The side choice checks that the stage file's encoder is the one it was trained with.
+
+Accuracy on the Orin NX (development sets, pixels off by more than 10 %; every guard of the round-23 rule):
+- **Against `refine`:** 0.3-7 m 4.72 % vs 5.13 %, 8-12 m 9.14 % vs 10.23 %. Thin-structure detection +0.28 / +0.45 points on
+  `tdev` / `tdevT`, wire and line detection on `tdevT` +0.36 / +0.50. The overall share of wrong pixels is 0.18-0.21 points lower on
+  the three TartanAir sets. No guard is worse.
+- **Against round 30's stage with the protection mask** (37.8 ms): 4.72 / 9.14 vs 4.88 / 9.54. Wire detection on `tdevT` is 0.09
+  points lower; every other guard is better or equal.
+
+Where the time goes (612 MHz): the side choice about 4.5 ms of GPU per set. That is the stereo costs ~1.0, the image features ~0.7-1.0,
+the protection detector ~0.9 (on its own CUDA stream), the network 0.5 and the rest 1 ms. The second pass and the band-stop add
+~1.0 ms and the window lookup 0.4 ms. The engine is the round-27 `t6s` engine (the CNN backbone and the transformer may use INT8 too:
+1.3 ms faster than `f7_b224_s2d.plan`).
+
+Verification of the port:
+- Every step was compared with the research code (PyTorch), on the same inputs. The head output matches within 6e-6 px and the
+  second pass within 1.1e-5 px. The side choice made the same decisions at every one of 35,770 pixels of two check sets. The
+  band-stop matches within 1e-6. The window lookup matches the research code as closely as the deployed lookup does.
+- The `f7` and `refine` modes give the same outputs as the previous version bit for bit (desktop, the synthetic check sets).
 
 ## Requirements
 
@@ -62,8 +131,9 @@ in a system path.
 cd ~/ros2_swarmnxt_ws/src
 git clone https://github.com/lis-epfl/depth_estimation_ros2
 
-# 2. engine for this board: on an Orin with JetPack 6 (TensorRT 10.3) the one shipped in models/ is installed after a load check;
-#    elsewhere one is built (several minutes, once). Nothing is downloaded.
+# 2. engines for this board (f7_b224_s2d.plan for the f7 / refine modes, f7_b224_s2d_t6s.plan for refine4): on an Orin with
+#    JetPack 6 (TensorRT 10.3) the ones shipped in models/ are installed after a load check; elsewhere they are built (several
+#    minutes each, once; --engines default builds only the first). Nothing is downloaded.
 cd depth_estimation_ros2
 python3 scripts/download_models.py
 
@@ -76,8 +146,8 @@ colcon build --symlink-install --packages-select depth_estimation_ros2
 source install/setup.bash
 ```
 
-The engine (`models/f7_b224_s2d.plan`) belongs to the board it was built on (GPU model and TensorRT version). After a JetPack
-upgrade, delete it and run `python3 scripts/download_models.py` again. Building the mixed-precision engine from scratch crashes on
+The engines (`models/f7_b224_s2d.plan`, `models/f7_b224_s2d_t6s.plan`) belong to the board they were built on (GPU model and
+TensorRT version). After a JetPack upgrade, delete them and run `python3 scripts/download_models.py` again. Building the mixed-precision engine from scratch crashes on
 TensorRT 10.3 (a TensorRT bug while timing one INT8 layout; with the shipped engine no build is needed there); the script then builds an
 FP16 engine instead (16 minutes, about 22 Hz instead of 26.9 Hz). Engine, calibration and `drone_params.yaml` are not tracked by git, so
 updating the package keeps them.
@@ -140,8 +210,9 @@ ros2 launch depth_estimation_ros2 depth_estimation_omninxt.launch.py pointcloud_
 ros2 launch depth_estimation_ros2 depth_estimation.launch.py
 ```
 
-Launch arguments: `params_file` (default `config/depth_omninxt_params.yaml`), `drone_params_file` (default
-`config/calibration/drone_params.yaml` if it exists), `pointcloud_frame_id`.
+Launch arguments: `depth_mode` (`f7`, `refine` (default) or `refine4`, see [Modes](#modes)), `params_file` (default
+`config/depth_omninxt_params.yaml`), `drone_params_file` (default `config/calibration/drone_params.yaml` if it exists),
+`pointcloud_frame_id`.
 
 In Foxglove or RViz: add `/depth/pointcloud/combined` (frame = `pointcloud_frame_id`) and, with `debug_grid: true`,
 the image `/depth/debug_grid/compressed`.
@@ -173,8 +244,13 @@ x to the right and y down, and the cone in which the node measures depth (110° 
 | `lens_fov_limit_deg` | `103` | half field of view when `lens_theta_max` is 0 |
 | `body_from_calib` | identity | 4 × 4 row-major transform from the calibration frame to the published frame |
 | `body_mask_dir` | `config/body_masks/fleet` | folder with `cam0.png` .. `cam3.png`; `""` = none |
-| `engine_path` | `models/f7_b224_s2d.plan` | TensorRT engine built on this machine |
-| `refine_model` | `f7_refine_r26_fast.frf` in the shipped configs (`""` in the code) | fine refinement stage (see below): weights file, absolute or in `models/` (also `f7_refine_r25.frf` = round 25, the default until 2026-12-08, the best thin-structure detection; `f7_refine_r26_min.frf` = round 26, the cheapest; `f7_refine_r25_fast.frf` = round 25; `f7_refine_r24c2w.frf`, `f7_refine_r24.frf`, `f7_refine_r24_fast.frf`, `f7_refine_r24c2.frf` = round 24; `f7_refine.frf` = round 23); `""` = off |
+| `depth_mode` | `refine` (set by the launch argument) | `f7`, `refine` or `refine4`, see [Modes](#modes) |
+| `models_dir` | `models/` (set by the launch files) | folder of the model files and engines; relative model names and the default engine are looked up there |
+| `engine_path` | the mode's engine in `models_dir` | TensorRT engine built on this machine: `f7_b224_s2d.plan` (`f7`, `refine`) or `f7_b224_s2d_t6s.plan` (`refine4`) |
+| `refine_model` | `f7_refine_r26_fast.frf` in the shipped configs (and in mode `refine` when not set) | fine refinement stage of mode `refine` (see below): weights file, absolute or in `models/` (also `f7_refine_r25.frf` = round 25, the default until 2026-12-08, the best thin-structure detection; `f7_refine_r26_min.frf` = round 26, the cheapest; `f7_refine_r25_fast.frf` = round 25; `f7_refine_r24c2w.frf`, `f7_refine_r24.frf`, `f7_refine_r24_fast.frf`, `f7_refine_r24c2.frf` = round 24; `f7_refine.frf` = round 23); `""` = off |
+| `refine_model2` | `""` | mode `refine`: optional second refinement pass (round 28): the stage run again on the first pass's output with its own weights file (same formats as `refine_model`, absolute or in `models/`; none is shipped); needs `refine_model`, ignored without it |
+| `protect_model` | `""` | mode `refine`: learned protection mask for the refinement stage's rule (round 30, `f7_protect_r30.fpd`; see "Protection mask" below; part of `refine4`), absolute or in `models/`; needs a `refine_model` with the rule it was trained for (the r28 `*_p65` files; the node stops at startup with any other); acts on the first pass only |
+| `protect_threshold` | `0.0` | threshold on the mask's probability; 0 = the file's own (0.10) |
 | `disp_offset` | `0` | engine disparity offset correction in grid px (see below; off by default; keep it off with the round-25 and round-26 weights `f7_refine_r25*.frf`, `f7_refine_r26*.frf`, the shipped default included) |
 | `pointcloud_frame_id` | `drone_centroid` | frame of the clouds |
 | `publish_combined_pointcloud`, `combined_pointcloud_topic` | `true`, `/depth/pointcloud/combined` | |
@@ -200,8 +276,14 @@ the planner's map builder (10 points per voxel) at 0.5 to 0.9: against 0.9, the 
 
 ## Performance
 
+Measured on 2026-12-18 with this version (`depth_offline`, median GPU time per set), Orin NX at 612 MHz / 918 MHz: `f7` 36.35 /
+25.15 ms, `refine` 38.36 / 26.50 ms, `refine4` 43.08 / 29.78 ms (engine `t6s`). Every mode is about 0.4 ms faster than in the table
+below because of round 27's faster fisheye → pieces step (`src/fisheye_pieces.cu`, same output bit for bit). The node at 25 Hz
+cameras: see [Modes](#modes). The GPU clock is the fleet's cap of 612 MHz unless said otherwise. 918 MHz is the highest GPU clock of
+the board's current firmware; setting it needs root (the fleet's boot service caps the GPU at 612 MHz).
+
 Jetson Orin NX 16 GB, JetPack 6.2.1, GPU clock capped at 612 MHz (the fleet setting), mixed-precision engine, four 1280 × 800 JPEG
-streams at 30 Hz:
+streams at 30 Hz (measured with the package of 2026-12-08):
 
 | | cameras at 30 Hz | cameras at 25 Hz |
 |---|---|---|
@@ -511,15 +593,47 @@ than 10 % at 8-12 m, but false alarms next to wires rise by 0.07 points (the bia
 belongs to one engine build only. Keep it off with the round-25 weights (`f7_refine_r25.frf`, `f7_refine_r25_fast.frf`): they were trained with the offset
 and remove it themselves (adding it as well would move the range too near).
 
+### Protection mask (round 30; part of `refine4`, optional in `refine`)
+
+The refinement stage never moves a pixel near a depth edge towards farther (the 5 × 9 window rule in the smoothing kernel). The rule
+keeps wires, poles and branches, which a correction would otherwise erase, but most of the corrections it blocks are good ones at
+ordinary object borders: with the rule off the stage is better everywhere except on thin structures. `protect_model:
+"f7_protect_r30.fpd"` restricts the rule to the pixels a small network marks as near a thin structure.
+
+The network (`src/fine_refine.cu`, `frf_det_kernel`; 5 layers, 8 channels, 3 × 3 convolutions with dilations 1, 2, 4, 1 and a 1 × 1
+output, 2633 weights, receptive field 17 px) reads the network's disparity relative to the rule's window and to a 15 × 15 window, its
+logarithm, the rule's candidate test, the confidence and visibility outputs, the lens mask and the left image (2 × 2 sub-pixels). It
+was trained on the stage's training data to predict a thin structure of the ground truth within 2 px of a candidate pixel; the
+threshold 0.10 favours keeping protection (recall first). It runs only on the 16 × 32 tiles that contain a candidate pixel, on its own
+CUDA stream while the stage's network runs, and the stage's smoothing kernel waits for it.
+
+Measured on the Orin NX (`depth_offline`, median GPU time per set, 2026-12-13, mixed-precision engine `t6s` of round 27):
+
+| configuration | GPU per set | wrong > 10 %, 0.3-7 m | wrong > 10 %, 8-12 m |
+|---|---|---|---|
+| stage `f7_refine_r28_xsm65_p1.frf` (one pass) | 37.09 ms | 4.945 % | 9.722 % |
+| ... + `protect_model: "f7_protect_r30.fpd"` | 37.78 ms | 4.880 % | 9.544 % |
+
+(Board-engine outputs on the synthetic and TartanAir check sets; a replicate mask trained with another data seed gives the same numbers within
+0.01 points.) No check set's thin, wire or line detection, false alarms next to wires or overall share of wrong pixels got reliably
+worse; on the flight recordings walls, floors and noise are unchanged. `scripts/export_protect.py` converts a detector checkpoint to the `.fpd` file.
+
+The detector is tied to the rule it was trained with (deg 0.3, prot 0.65, 5 × 9 window; written in the `.fpd` header). The node stops
+at startup with a message when `refine_model` has another rule (for example `f7_refine_r26_fast.frf`, prot 0.75): there set
+`protect_model: ""`. A damaged `.fpd` (weights that are not finite numbers) is refused, and where the detector's output is not a number
+the full rule applies.
+
 ## Tools
 
 | | |
 |---|---|
 | `scripts/download_models.py` | checks the network files and builds the engine if it is missing (called by the swarm-nxt playbook) |
-| `scripts/build_engine.py` | builds the engine: `--precision mixed` (default) or `fp16`, `--force` |
+| `scripts/build_engine.py` | builds an engine: `--scope default` (`f7_b224_s2d.plan`) or `t6s` (`f7_b224_s2d_t6s.plan`, mode `refine4`), `--precision mixed` (default) or `fp16`, `--force` |
 | `scripts/make_body_masks.py` | body masks of a drone from a flight recording |
 | `scripts/export_refine.py` | trained refinement checkpoint -> `.frf` weights file for `refine_model` |
-| `ros2 run depth_estimation_ros2 depth_offline ...` | the node's pipeline on image files, without ROS: writes range / state / trust / cloud as raw arrays, `--iters N --stage-timing` times every stage |
+| `scripts/export_protect.py` | trained protection-detector checkpoint -> `.fpd` weights file |
+| `scripts/export_side.py` | trained side-choice checkpoint -> `.fsc` weights file of refinement 4 (with the settings of the mode) |
+| `ros2 run depth_estimation_ros2 depth_offline ...` | the node's pipeline on image files, without ROS: writes range / state / trust / cloud as raw arrays, `--iters N --stage-timing` times every stage; `--mode f7\|refine\|refine4 --models <models folder>` = the node's modes (give the mode's engine with `--engine`) |
 | `ros2 run depth_estimation_ros2 fake_cameras c0.jpg c1.jpg c2.jpg c3.jpg --rate 30` | publishes image files as the four camera topics, for bench tests |
 
 ## How it works
@@ -588,6 +702,11 @@ four-camera sets of a real flight of nxt3, and eight synthetic four-camera sets 
 | `f7_refine_r26_fast.frf` / `f7_refine_r26_min.frf` with the desktop TensorRT engine vs `f7_refine_r24c2w.frf`, development sets | 8-12 m pixels off by more than 10 % 10.98 → 9.98 % [-1.22, -0.81] / 10.17 % [-1.00, -0.64]; every check against round 24 passes |
 | `f7_refine_r26_fast.frf` / `f7_refine_r26_min.frf` on the five benchmarks (PyTorch, the shipped engine's offset reproduced, one disclosed pass each) vs `f7_refine_r25.frf` | four general sets pooled, 8-12 m off by more than 10 % 6.51 → 6.27 % [-0.29, -0.18] / 6.33 % [-0.23, -0.12]; 4-8 m and 12-20 m better; fewer false alarms next to wires; thin / wire detection 0.2-0.3 / 0.3-0.5 points lower |
 | `f7_refine_r26_fast.frf` / `f7_refine_r26_min.frf` on the real flight (nxt3), the shipped engine's offset reproduced, vs `f7_refine_r25.frf` | walls 6-8 / 8-12 m 4.51 / 3.83 % and 4.57 / 3.88 % off by more than 10 % (4.93 / 4.05 %), floor 4.60 / 9.52 % and 4.38 / 9.09 % (4.94 / 10.35 %), noise 3.09 / 3.88 % and 3.06 / 3.84 % (3.13 / 3.95 %) |
+| Depth modes (2026-12-18): `f7` / `refine` outputs vs the previous version of the package (desktop, 8 synthetic sets) | bit-identical (32 / 32 output files each); so are round 30's stage + protection mask vs its own build |
+| `refine4` (CUDA) vs its research implementation (PyTorch) on the same inputs, 2 synthetic sets | head 6e-6 px; protection detector: the same mask at the pixels the rule and the veto read (differences only next to the sky, from the test's emulation of the engine offset); side choice: the same decision at all 35 770 listed pixels; second pass 1.1e-5 px; band-stop 1e-6 px; window lookup as close as the deployed lookup |
+| `refine4` on the Orin NX, development sets (board engine `t6s`), vs `refine` (shipped engine) | pixels off by more than 10 %: 0.3-7 m 4.72 vs 5.13 %, 8-12 m 9.14 vs 10.23 %; thin / wire / line detection better or equal on every set; no guard worse |
+| GPU time per set on the Orin NX (`depth_offline`, 8 synthetic sets, the last one 300 times; 612 / 918 MHz) | `f7` 36.35 / 25.15 ms, `refine` 38.36 / 26.50 ms, `refine4` 43.08 / 29.78 ms |
+| The node with `fake_cameras` at 25 Hz on the Orin NX (800 clouds) | `refine` 612 MHz: 25.0 Hz, none skipped, 47 ms images → cloud; `refine4` 612 MHz: 24.0 Hz (1 set in 25 skipped), 70 ms; `refine4` 918 MHz: 25.0 Hz, none skipped, 38 ms |
 
 **Not tested yet:** the node with the real OAK cameras on a drone, the planner consuming the clouds on the drone, and a flight. The
 per-pixel depth of this network on real flights was checked in the research project (flight videos, floor flatness 2.4–3.0 cm), but
@@ -605,12 +724,16 @@ not through this package.
   `calibration_resolution`, `transform_config_path`, `filter_disparity` (now `trust_min`), `run_parallel`,
   `num_pointcloud_workers`, `logging.*`.
 - `scripts/download_models.py` no longer downloads: the network is in the repository and the script builds the engine.
+- Since 2026-12-18: the depth mode (`depth_mode`: `f7`, `refine` = the previous behaviour and the default, `refine4`; see
+  [Modes](#modes)). The launch files pass `models_dir` instead of `engine_path`, and `scripts/download_models.py` also installs the
+  engine of `refine4` (`models/f7_b224_s2d_t6s.plan`).
 - In `swarm-nxt`: the "Camera Calibration" step of `docs/drone-setup.md` changes (copy the camera chain instead of the maps); the
   playbook and the launch template work as they are. The `onnxruntime-gpu` installation is no longer needed for depth.
 
 ## Troubleshooting
 
-- **"cannot open the TensorRT engine"**: run `python3 scripts/download_models.py` on the drone.
+- **"cannot open the TensorRT engine"**: run `python3 scripts/download_models.py` on the drone (with `depth_mode:=refine4` the engine
+  is `models/f7_b224_s2d_t6s.plan`; a copy of the package from before 2026-12-18 installed only `f7_b224_s2d.plan`).
 - **"TensorRT could not load ..."**: the engine was built on another board or TensorRT version; `python3 scripts/build_engine.py --force`.
 - **"No complete image set"**: the four topics are not all publishing, or their stamps differ (`sync_policy: approx`), or the driver
   publishes only the assembled image (`publish_cams_individually: true`).
@@ -618,4 +741,5 @@ not through this package.
   1280 × 800 images if the cameras run at that size).
 - **Cameras reported far from 90° apart at start-up**: wrong calibration file or topic order.
 - **Close points all around the drone**: the propeller guard is seen; use the body masks.
-- **Low rate**: check `verbose: true`; the GPU time should be about 37.2 ms. Other GPU users (a second network) share the GPU.
+- **Low rate**: check `verbose: true`; the GPU time should be about 36-38 ms (`f7`, `refine`) at 612 MHz. Other GPU users (a second
+  network) share the GPU. `refine4` needs about 43 ms at 612 MHz and publishes about 24 clouds per second from 25 Hz cameras.

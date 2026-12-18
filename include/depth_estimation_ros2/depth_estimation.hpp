@@ -64,7 +64,12 @@ class DepthEstimation : public rclcpp::Node {
   bool approx_sync_ = false;
   double sync_slop_ = 0.005;
   std::string calibration_file_, lens_terms_file_, body_mask_dir_, engine_path_, frame_id_, combined_topic_, camera_topic_prefix_;
+  std::string refine_model2_;  // R28 cascade: optional second stage weights ("" = off)
+  std::string protect_model_;  // R30: optional learned protection mask of the stage's rule ("" = off)
+  double protect_threshold_ = 0.0;  // its probability threshold (<= 0: the file's default)
   std::string refine_model_;  // optional fine refinement stage weights ("" = off)
+  std::string depth_mode_;    // round 34: f7 | refine | refine4 (F7Pipeline::ApplyMode)
+  std::string models_dir_;    // round 34: folder of the model files and engines ("" = <share>/models; the launch files pass <root>/models)
   double disp_offset_ = 0.0;  // engine disparity offset correction (grid px; 0 = off)
   std::vector<double> theta_max_, body_from_calib_;
   double fov_limit_deg_ = 103.0;

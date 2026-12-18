@@ -728,6 +728,159 @@ __global__ void __launch_bounds__(RT_X * RT_Y) sph_fuse_blend_kernel(SphCfg c, c
     if (tr) tr[o] = tt;
 }
 
+// Round 34 (refinement 4: round 23 / 32 "seg+peak:<ratio>:near", design_r23/probe_merge/merge_variants.py via design_r32/learn/
+// plugin_mrg32.py): sph_fuse_blend_kernel with a different per-run value. The nearest run pixel N decides coverage, trust and weight as
+// deployed; the value is the bilinear mix of the 2 x 2 run pixels around the ray restricted to the SAME SURFACE (valid in-grid taps
+// whose inverse range lies within the ratio of N's, N always), used when at least two taps qualify and N is not a local maximum of
+// the inverse range (some valid 8-neighbour of N is strictly nearer: a tie keeps the nearest value); otherwise N's value. Two light
+// passes first: the inverse range of every run pixel (the deployed formula, so N's value is bit-identical to sph_fuse_blend_kernel's)
+// and the "not a local maximum" flag of every valid run pixel; the lookup then reads them. The same-surface test in float64.
+__device__ __forceinline__ float sph_rho(const SphCfg& c, float b, const float2* colcs, float d, int role, int X) {
+    const float dd = d * c.irpxr;
+    float sdd, cdd;
+    sincosf(dd, &sdd, &cdd);
+    const float2 pc = colcs[X];
+    const float cs = role ? fmaf(pc.x, cdd, -pc.y * sdd) : fmaf(pc.x, cdd, pc.y * sdd);
+    return __fdividef(sdd, fmaxf(b * cs, 1e-6f));
+}
+
+// rho [8 runs][RH][RW] (run i = 2 p + role: role 0 = the left run p (disp), 1 = the warped right run p (dr)) and up [8 runs][RH][RW] = 1
+// where the pixel is valid and some valid in-grid 8-neighbour has a strictly larger inverse range; one tile of 32 x 8 pixels + a
+// 1-pixel halo in shared memory per block.
+__global__ void __launch_bounds__(256) sph_rhopeak_kernel(SphCfg c, const SphGeo* __restrict__ geo, const float2* __restrict__ colcs,
+                                                          const float* __restrict__ disp, const float* __restrict__ dr, const uint8_t* __restrict__ vl,
+                                                          const uint8_t* __restrict__ vr, float* __restrict__ rho, uint8_t* __restrict__ up) {
+    __shared__ float sR[10][34];
+    __shared__ uint8_t sV[10][34];
+    const int i = blockIdx.z, p = i >> 1, role = i & 1, x0 = blockIdx.x * 32, y0 = blockIdx.y * 8;
+    const int plane = c.RH * c.RW;
+    const float* D = (role ? dr : disp) + p * plane;
+    const uint8_t* V = (role ? vr : vl) + p * plane;
+    const float b = geo->pg[p].b;
+    for (int k = threadIdx.x; k < 340; k += 256) {
+        const int ry = k / 34, rx = k - ry * 34, y = y0 - 1 + ry, x = x0 - 1 + rx;
+        float r = 0.f;
+        uint8_t v = 0;
+        if (y >= 0 && y < c.RH && x >= 0 && x < c.RW) { r = sph_rho(c, b, colcs, D[y * c.RW + x], role, x); v = V[y * c.RW + x]; }
+        sR[ry][rx] = r; sV[ry][rx] = v;
+    }
+    __syncthreads();
+    const int tx = threadIdx.x & 31, ty = threadIdx.x >> 5, x = x0 + tx, y = y0 + ty;
+    if (x >= c.RW || y >= c.RH) return;
+    const float r0 = sR[ty + 1][tx + 1];
+    uint8_t u = 0;
+    if (sV[ty + 1][tx + 1]) {
+#pragma unroll
+        for (int dy = 0; dy < 3; ++dy)
+#pragma unroll
+            for (int dx = 0; dx < 3; ++dx)
+                if ((dy != 1 || dx != 1) && sV[ty + dy][tx + dx] && sR[ty + dy][tx + dx] > r0) u = 1;   // (outside the grid: sV = 0)
+    }
+    rho[i * plane + y * c.RW + x] = r0;
+    up[i * plane + y * c.RW + x] = u;
+}
+// max(a, b) <= ratio x min(a, b) in float64 (the research rule), decided in float32 except within 1e-6 of the bound
+__device__ __forceinline__ bool same_surface(float a, float b, float ratio_f, double ratio) {
+    const float hi = fmaxf(a, b), lo = fminf(a, b), bound = ratio_f * lo;
+    const float tol = 1e-6f * fabsf(bound);
+    if (hi < bound - tol) return true;
+    if (hi > bound + tol) return false;
+    return (double)hi <= ratio * (double)lo;
+}
+
+__global__ void __launch_bounds__(RT_X * RT_Y) sph_fuse_seg_kernel(SphCfg c, const SphGeo* __restrict__ geo, const float2* __restrict__ wrowcs,
+                                                                   const float2* __restrict__ wcolcs, const float* __restrict__ rho,
+                                                                   const uint8_t* __restrict__ up, const float* __restrict__ dr,
+                                                                   const uint8_t* __restrict__ vl, const uint8_t* __restrict__ vr,
+                                                                   const uint8_t* __restrict__ wr, const float* __restrict__ occ,
+                                                                   const float* __restrict__ conf, double ratio, float* __restrict__ q,
+                                                                   uint8_t* __restrict__ ok, float* __restrict__ tr) {
+    __shared__ SphGeo G;
+    const int tid = threadIdx.y * RT_X + threadIdx.x;
+    const int nwords = (int)(sizeof(SphGeo) / 4);
+    for (int i = tid; i < nwords; i += RT_X * RT_Y) ((int*)&G)[i] = ((const int*)geo)[i];
+    __syncthreads();
+    const SphPairGeo* g = G.pg;
+    const int col = blockIdx.x * RT_X + threadIdx.x, r = blockIdx.y * RT_Y + threadIdx.y, k = blockIdx.z;
+    if (col >= c.WIN || r >= c.H) return;
+    const float2 er = wrowcs[r], ec = wcolcs[col];
+    const float u0 = er.x * ec.x, u1 = er.x * ec.y, u2 = er.y;
+    const int plane = c.RH * c.RW;
+    const float cxg = 0.5f * (float)(c.RW - 1), cyg = 0.5f * (float)(c.RH - 1);
+    bool in[2] = {false, false};
+    float qc[2] = {0.f, 0.f}, tc[2] = {0.f, 0.f}, wc[2] = {0.f, 0.f};
+    const int nr = min(G.nrun[k], 2);
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        if (n >= nr) continue;
+        const int i = G.runs[k][n], p = i >> 1, role = i & 1;
+        const float* E = g[p].E[role];
+        const float d1 = u0 * E[0] + u1 * E[1] + u2 * E[2];
+        const float d2 = u0 * E[3] + u1 * E[4] + u2 * E[5];
+        const float d3 = u0 * E[6] + u1 * E[7] + u2 * E[8];
+        const float s1 = fminf(fmaxf(d1, -1.f), 1.f);
+        const float phi = asinf(s1), alpha = atan2f(d3, d2);
+        const float xf = fmaf(phi, c.rpxr, cxg), yf = fmaf(-alpha, c.rpxr_a, cyg);
+        const float xi = rintf(xf), yi = rintf(yf);
+        if (!(xi >= 0.f && xi < (float)c.RW && yi >= 0.f && yi < (float)c.RH)) continue;
+        const int X = (int)xi, Y = (int)yi, gi = p * plane + Y * c.RW + X;
+        const uint8_t* V = (role ? vr : vl) + p * plane;
+        if (!V[Y * c.RW + X]) continue;
+        const float* R = rho + i * plane;
+        const float rn = R[Y * c.RW + X];
+        float t = 0.f;
+        if (!role) t = __fmul_rn(conf[gi], occ[gi]);
+        else if (wr[gi]) {
+            const float d = dr[gi];
+            const int xs = (int)fminf(fmaxf(rintf(__fadd_rn((float)X, d)), 0.f), (float)(c.RW - 1));
+            const int gs = p * plane + Y * c.RW + xs;
+            t = __fmul_rn(conf[gs], occ[gs]);
+        }
+        float qv = c.K * rn;
+        if (up[i * plane + Y * c.RW + X]) {                  // N is not a local maximum: the same-surface bilinear value
+            const float fx0 = floorf(xf), fy0 = floorf(yf);
+            const int x0 = (int)fx0, y0 = (int)fy0;
+            const float fx = xf - fx0, fy = yf - fy0;
+            int nuse = 0;
+            float wsum = 0.f, rsum = 0.f;
+#pragma unroll
+            for (int tp = 0; tp < 4; ++tp) {
+                const int a = tp >> 1, b = tp & 1, yy = y0 + a, xx = x0 + b;
+                const float w = (a ? fy : 1.f - fy) * (b ? fx : 1.f - fx);
+                float rv = rn;
+                if (!(xx == X && yy == Y)) {
+                    if (!(xx >= 0 && xx < c.RW && yy >= 0 && yy < c.RH) || !V[yy * c.RW + xx]) continue;
+                    rv = R[yy * c.RW + xx];
+                    if (!same_surface(rv, rn, (float)ratio, ratio)) continue;
+                }
+                ++nuse; wsum += w; rsum += w * rv;
+            }
+            if (nuse >= 2 && wsum > 0.f) qv = c.K * (rsum / wsum);
+        }
+        in[n] = true;
+        qc[n] = qv;
+        tc[n] = t;
+        wc[n] = __fadd_rn(__fmul_rn(t, fmaf(-s1, s1, 1.f)), 1e-6f);
+    }
+    const int o = (k * c.H + r) * c.WIN + col;
+    if (!in[0] && !in[1]) {
+        q[o] = 0.f; ok[o] = 0;
+        if (tr) tr[o] = 0.f;
+        return;
+    }
+    float qq, tt;
+    if (in[0] && in[1] && fabsf(__fsub_rn(qc[0], qc[1])) <= fmaxf(0.5f, __fmul_rn(0.10f, fminf(qc[0], qc[1])))) {
+        const float ws = fmaxf(__fadd_rn(wc[0], wc[1]), 1e-12f);
+        qq = __fdiv_rn(__fadd_rn(__fmul_rn(wc[0], qc[0]), __fmul_rn(wc[1], qc[1])), ws);
+        tt = __fdiv_rn(__fadd_rn(__fmul_rn(wc[0], tc[0]), __fmul_rn(wc[1], tc[1])), ws);
+    } else {
+        const bool first = wc[0] >= wc[1];
+        qq = first ? qc[0] : qc[1]; tt = first ? tc[0] : tc[1];
+    }
+    q[o] = qq; ok[o] = 1;
+    if (tr) tr[o] = tt;
+}
+
 // the coverage fill, in place after a fuse kernel (ok is 0 / 1 everywhere): one thread per window pixel. Reads q only of covered
 // pixels (ok == 1), which no thread of this kernel writes; an uncovered neighbour reads as 0 or, once filled, 2: never as 1.
 __global__ void __launch_bounds__(RT_X * RT_Y) sph_fill_kernel(int H, int WIN, int R, float* q, uint8_t* ok) {
@@ -1154,6 +1307,36 @@ int sph_fuse2(void* hv, const void* disp, const void* dr, const void* vl, const 
     return cuda_status("sph_fill_kernel");
 }
 
+
+// Round 34 (refinement 4): the blend rule with the same-surface bilinear run value (sph_fuse_seg_kernel; ratio 1.1 for refinement 4)
+// and the coverage fill as sph_fuse2.
+int sph_fuse_seg(void* hv, const void* disp, const void* dr, const void* vl, const void* vr, const void* wr, const void* occ, const void* conf,
+                 void* q, void* ok, void* tr, float ratio, int fill_r, void* rho_ws, void* stream) {
+    SphHandle* h = (SphHandle*)hv;
+    if (!h || !disp || !dr || !vl || !vr || !wr || !occ || !conf || !q || !ok || !rho_ws) return fail("sph_fuse_seg: null argument");
+    if (!(ratio >= 1.f && ratio < 2.f)) return fail("sph_fuse_seg: ratio must be in [1, 2)");
+    if (fill_r < 0 || fill_r > 7) return fail("sph_fuse_seg: fill_r must be 0..7");
+    const SphCfg& c = h->cfg;
+    cudaStream_t st = (cudaStream_t)stream;
+    float* rho = (float*)rho_ws;
+    uint8_t* up = (uint8_t*)(rho + (size_t)8 * c.RH * c.RW);
+    sph_rhopeak_kernel<<<dim3((c.RW + 31) / 32, (c.RH + 7) / 8, 8), 256, 0, st>>>(c, (const SphGeo*)(h->ws + h->L.geo), (const float2*)(h->ws + h->L.col),
+                                                                               (const float*)disp, (const float*)dr, (const uint8_t*)vl,
+                                                                               (const uint8_t*)vr, rho, up);
+    dim3 blk(RT_X, RT_Y), grd((c.WIN + RT_X - 1) / RT_X, (c.H + RT_Y - 1) / RT_Y, 4);
+    sph_fuse_seg_kernel<<<grd, blk, 0, st>>>(c, (const SphGeo*)(h->ws + h->L.geo), (const float2*)(h->ws + h->L.wrow), (const float2*)(h->ws + h->L.wcol),
+                                              rho, up, (const float*)dr, (const uint8_t*)vl, (const uint8_t*)vr, (const uint8_t*)wr,
+                                              (const float*)occ, (const float*)conf, (double)ratio, (float*)q, (uint8_t*)ok, (float*)tr);
+    int e = cuda_status("sph_fuse_seg_kernel");
+    if (e || fill_r == 0) return e;
+    sph_fill_kernel<<<grd, blk, 0, st>>>(c.H, c.WIN, fill_r, (float*)q, (uint8_t*)ok);
+    return cuda_status("sph_fill_kernel");
+}
+// bytes of sph_fuse_seg's workspace (inverse range maps + flags of the 8 runs)
+size_t sph_fuse_seg_bytes(void* hv) {
+    SphHandle* h = (SphHandle*)hv;
+    return h ? (size_t)8 * h->cfg.RH * h->cfg.RW * 5 : 0;
+}
 
 // R14 fa: lg [4, 4*NT, RH/2, RW/2] fp32, din / dout [4, RH, RW] fp32 (separate buffers)
 int sph_edge(void* hv, int NT, const void* lg, const void* din, void* dout, void* stream) {
