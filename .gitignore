@@ -2,6 +2,9 @@
 models/*.plan
 !models/f7_b224_s2d.orin_trt10.3.plan
 !models/f7_b224_s2d_t6s.orin_trt10.3.plan
+!models/f8_b224_s2d.orin_trt10.3.plan
+!models/f8_b224_s2d_t6s.orin_trt10.3.plan
+!models/f8_b224_s2d_c20.orin_trt10.3.plan
 models/*.plan.json
 models/*.plan.tmp
 models/*.timing.cache

@@ -74,6 +74,7 @@ DepthEstimation::DepthEstimation(const rclcpp::NodeOptions& options) : Node("dep
       pub_camera_[k] = create_publisher<sensor_msgs::msg::PointCloud2>(camera_topic_prefix_ + std::to_string(k), rclcpp::QoS(2));
   }
   if (debug_grid_) pub_debug_ = create_publisher<sensor_msgs::msg::CompressedImage>("/depth/debug_grid/compressed", rclcpp::QoS(2));
+  if (cloud_opt_.safe_fill_radius > 0) pub_safe_ = create_publisher<sensor_msgs::msg::PointCloud2>("/depth/pointcloud/safe_points", rclcpp::QoS(2));
   srv_info_ = create_service<depth_estimation_ros2::srv::GetCameraInfo>(
       "~/get_camera_info", std::bind(&DepthEstimation::OnCameraInfo, this, std::placeholders::_1, std::placeholders::_2));
   prep_thread_ = std::thread(&DepthEstimation::PrepLoop, this);
@@ -83,6 +84,9 @@ DepthEstimation::DepthEstimation(const rclcpp::NodeOptions& options) : Node("dep
   report_timer_ = create_wall_timer(std::chrono::seconds(5), std::bind(&DepthEstimation::Report, this));
   RCLCPP_INFO(get_logger(), "Ready: points in frame '%s' on %s (trust >= %.2f, range %.2f-%.1f m, every %d. pixel)", frame_id_.c_str(),
               combined_topic_.c_str(), cloud_opt_.trust_min, cloud_opt_.range_min, cloud_opt_.range_max, cloud_opt_.stride);
+  if (cloud_opt_.safe_fill_radius > 0)
+    RCLCPP_INFO(get_logger(), "Safe cloud: pixels below that trust give a point at the nearest continuation of the trusted surfaces within %d window pixels (%.1f deg)",
+                cloud_opt_.safe_fill_radius, cloud_opt_.safe_fill_radius / 2.2);
 }
 
 DepthEstimation::~DepthEstimation() {
@@ -110,6 +114,7 @@ void DepthEstimation::DeclareParameters() {
   body_from_calib_ = declare_parameter<std::vector<double>>("body_from_calib", std::vector<double>{});
   body_mask_dir_ = declare_parameter<std::string>("body_mask_dir", "");
   depth_mode_ = declare_parameter<std::string>("depth_mode", "refine");
+  network_ = declare_parameter<std::string>("network", "f8");
   models_dir_ = declare_parameter<std::string>("models_dir", "");
   engine_path_ = declare_parameter<std::string>("engine_path", "");
   refine_model_ = declare_parameter<std::string>("refine_model", "");
@@ -127,6 +132,11 @@ void DepthEstimation::DeclareParameters() {
   cloud_opt_.range_max = static_cast<float>(declare_parameter<double>("range_max", 40.0));
   cloud_opt_.stride = static_cast<int>(declare_parameter<int>("point_stride", 1));
   cloud_opt_.keep_filled = declare_parameter<bool>("keep_filled_pixels", false);
+  // The safe cloud (on by default since 2026-12-21): pixels measured without trust become points at the nearest continuation of
+  // the trusted surfaces within safe_fill_radius window pixels (README "Safe cloud"). false: only trusted pixels give points.
+  const bool safe_cloud = declare_parameter<bool>("safe_cloud", true);
+  const int safe_radius = static_cast<int>(declare_parameter<int>("safe_fill_radius", 8));
+  cloud_opt_.safe_fill_radius = safe_cloud ? std::max(1, safe_radius) : 0;
   debug_grid_ = declare_parameter<bool>("debug_grid", false);
   debug_every_ = std::max<int>(1, declare_parameter<int>("debug_grid_every", 3));
   verbose_ = declare_parameter<bool>("verbose", false);
@@ -134,6 +144,10 @@ void DepthEstimation::DeclareParameters() {
   info_hfov_deg_ = declare_parameter<double>("camera_info_hfov_deg", 110.0);
   info_vfov_deg_ = declare_parameter<double>("camera_info_vfov_deg", 100.0);
   info_tilt_deg_ = declare_parameter<double>("camera_info_tilt_deg", 8.0);
+  // The network on finer columns for all four pairs (README "Finer columns"): 2 = twice the column rate, 1 = the standard rate.
+  // 0 (the default) = 2 with network f8 in the modes f7 and refine, else 1 (see Load()).
+  columns_ = declare_parameter<double>("columns", 0.0);
+  columns_grid_w_ = static_cast<int>(declare_parameter<int>("columns_grid_w", 0));
 }
 
 void DepthEstimation::Load() {
@@ -142,7 +156,22 @@ void DepthEstimation::Load() {
   const std::string share = ament_index_cpp::get_package_share_directory("depth_estimation_ros2");
   if (calibration_file_.empty()) calibration_file_ = share + "/config/calibration/kalibr_imucam_chain.yaml";
   const std::string models = models_dir_.empty() ? share + "/models" : models_dir_;
-  if (engine_path_.empty()) engine_path_ = models + "/" + F7Pipeline::EngineFileForMode(depth_mode_);
+  if (!F7Pipeline::KnownNetwork(network_)) throw std::runtime_error("network must be f7 or f8, not '" + network_ + "'");
+  const bool own_engine = !engine_path_.empty();
+  if (!own_engine) engine_path_ = models + "/" + F7Pipeline::EngineFileForMode(depth_mode_, network_);
+  // columns: 0 = the default of the network and the mode: twice the column rate with f8 in the modes f7 and refine (the engine
+  // <engine name>_c20.plan), else the standard rate: f7 has no weights for finer columns, refinement 4 runs at the standard rate,
+  // and an engine given as engine_path is taken to be a standard one unless columns says otherwise.
+  const bool columns_auto = columns_ == 0.0;
+  if (columns_auto) columns_ = (!own_engine && network_ == "f8" && depth_mode_ != "refine4") ? 2.0 : 1.0;
+  if (columns_ != 1.0) {
+    if (columns_ != 1.5 && columns_ != 2.0) throw std::runtime_error("columns must be 1, 1.5 or 2 (0 = the default of the network and the mode)");
+    if (depth_mode_ == "refine4") throw std::runtime_error("depth_mode refine4 does not run with finer columns: set columns:=1, or use refine or f7");
+    if (!own_engine && network_ != "f8")
+      throw std::runtime_error("finer columns need network f8 (" + network_ + " has no weights for them): set columns:=1 or network:=f8");
+    if (columns_grid_w_ == 0) columns_grid_w_ = columns_ == 1.5 ? 384 : 512;
+    if (!own_engine) engine_path_.insert(engine_path_.size() - 5, columns_ == 1.5 ? "_c15" : "_c20");
+  }
   if (!refine_model_.empty() && refine_model_[0] != '/') refine_model_ = models + "/" + refine_model_;
   if (!refine_model2_.empty() && refine_model2_[0] != '/') refine_model2_ = models + "/" + refine_model2_;
   if (!protect_model_.empty() && protect_model_[0] != '/') protect_model_ = models + "/" + protect_model_;
@@ -189,6 +218,14 @@ void DepthEstimation::Load() {
   po.protect_model = protect_model_;
   po.protect_thr = static_cast<float>(protect_threshold_);
   po.disp_offset = static_cast<float>(disp_offset_);
+  if (columns_ != 1.0) {
+    po.hx = columns_;
+    po.grid_w = columns_grid_w_;
+    RCLCPP_INFO(get_logger(), "Columns: the network runs at %.1f x the column rate on pair windows of %d columns (%.0f deg)", columns_, columns_grid_w_,
+                columns_grid_w_ / (2.2 * columns_));
+  } else if (columns_auto) {
+    RCLCPP_INFO(get_logger(), "Columns: the standard column rate (finer columns are the default only with network f8 in the modes f7 and refine)");
+  }
   std::string merr;
   if (depth_mode_ == "refine4") {   // the shipped configs set refine_model (mode refine's stage): say what is not used, no warning
     std::string unused;
@@ -203,6 +240,12 @@ void DepthEstimation::Load() {
   if (!F7Pipeline::ApplyMode(&po, depth_mode_, models, &merr)) throw std::runtime_error(merr);
   RCLCPP_INFO(get_logger(), "Depth mode: %s (%s)", depth_mode_.c_str(),
               depth_mode_ == "f7" ? "the network alone" : depth_mode_ == "refine" ? "network + refinement stage" : "network + refinement 4");
+  if (own_engine)
+    RCLCPP_INFO(get_logger(), "Network: the engine given as engine_path (%s); the parameter network is not used", engine_path_.c_str());
+  else
+    RCLCPP_INFO(get_logger(), "Network: %s (%s)", network_.c_str(),
+                network_ == "f7" ? "round 19 weights, synthetic training only"
+                                : columns_ != 1.0 ? "the weights trained for finer columns, round 36" : "round 35 weights, trained with real images");
   pipe_ = std::make_unique<F7Pipeline>(po, rig_);
   if (gpu_pre_) pipe_->EnableGpuPieces(rig_, keep);
   RCLCPP_INFO(get_logger(), "%s", pipe_->Describe().c_str());
@@ -435,9 +478,18 @@ void DepthEstimation::PublishLoop() {
 void DepthEstimation::Publish(const Prepared& in, const F7Pipeline::Output& out, const F7Timing& tm) {
   const auto t0 = Clock::now();
   size_t total = 0;
+  cloud_->PrepareSafe(out, cloud_opt_);   // safe cloud: the four windows in four threads (no-op when it is off)
+  const bool want_safe = pub_safe_ && pub_safe_->get_subscription_count() > 0;
+  safe_xyz_.clear();
   for (int k = 0; k < 4; ++k) {
     xyz_[k].clear();
-    total += cloud_->Append(k, out, cloud_opt_, &xyz_[k]);
+    total += cloud_->Append(k, out, cloud_opt_, &xyz_[k], want_safe ? &safe_xyz_ : nullptr);
+  }
+  if (want_safe) {
+    auto msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
+    FillCloud(*msg, in.stamp, frame_id_, safe_xyz_.size() / 3);
+    std::memcpy(msg->data.data(), safe_xyz_.data(), safe_xyz_.size() * sizeof(float));
+    pub_safe_->publish(std::move(msg));
   }
   if (pub_combined_) {
     auto msg = std::make_unique<sensor_msgs::msg::PointCloud2>();

@@ -66,6 +66,7 @@ add_library(f7_depth STATIC
   src/side_choice.cu
   src/band_stop.cu
   src/fisheye_pieces.cu
+  src/hx_pool.cu
   src/f7_pipeline.cpp
   src/rig_calibration.cpp
 )
@@ -100,6 +101,9 @@ install(PROGRAMS
   scripts/export_refine.py
   scripts/export_protect.py
   scripts/export_side.py
+  scripts/obstacle_check.sh
+  scripts/obstacle_map_rays.py
+  scripts/obstacle_map_sequence.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

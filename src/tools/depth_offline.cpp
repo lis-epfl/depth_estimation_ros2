@@ -158,6 +158,11 @@ int RunPiecesList(std::map<std::string, std::string>& a, const std::map<std::str
   po.protect_thr = std::stof(get("protect-thr", "0"));
   po.refine_debug = refine_debug;
   po.disp_offset = std::stof(get("disp-offset", "0"));
+po.hx = std::stod(get("hx", "1")); po.grid_w = std::stoi(get("grid-w", "0"));   // finer columns: the column rate and the pair windows in grid columns
+  if (a.count("columns")) {   // --columns 1 | 1.5 | 2: the node's setting (pair windows of 384 / 512 grid columns)
+    po.hx = std::stod(a["columns"]);
+    po.grid_w = po.hx == 1.5 ? 384 : po.hx == 2.0 ? 512 : 0;
+  }
   Refine4Options(a, flags, &po);
   F7Pipeline pipe(po, rig);
   std::printf("%s; input: pre-made pieces + per-set rig (--pieces-list %s, %zu sets)\n", pipe.Describe().c_str(), a["pieces-list"].c_str(),
@@ -353,6 +358,11 @@ int main(int argc, char** argv) {
     po.protect_thr = std::stof(get("protect-thr", "0"));
     po.refine_debug = refine_debug;
     po.disp_offset = std::stof(get("disp-offset", "0"));
+    po.hx = std::stod(get("hx", "1")); po.grid_w = std::stoi(get("grid-w", "0"));   // finer columns: the column rate and the pair windows in grid columns
+    if (a.count("columns")) {   // --columns 1 | 1.5 | 2: the node's setting (pair windows of 384 / 512 grid columns)
+      po.hx = std::stod(a["columns"]);
+      po.grid_w = po.hx == 1.5 ? 384 : po.hx == 2.0 ? 512 : 0;
+    }
     Refine4Options(a, flags, &po);
     F7Pipeline pipe(po, rig);
     if (!cpu_pieces) pipe.EnableGpuPieces(rig, keep);
@@ -362,6 +372,8 @@ int main(int argc, char** argv) {
     cl.trust_min = std::stof(get("trust-min", "0.9"));
     cl.stride = std::stoi(get("stride", "1"));
     cl.range_max = std::stof(get("range-max", "40"));
+    cl.safe_fill_continue = get("safe-rule", "continue") != "max";   // continue (default) | max
+    cl.safe_fill_radius = std::stoi(get("safe-fill", "0"));   // round 36: untrusted pixels -> points at the nearest trusted range within this many window pixels
     const auto dumps = Split(get("dump", ""), ',');
     uint8_t* pieces = cpu_pieces ? pipe.AllocPieces() : nullptr;
     uint8_t* imgbuf = cpu_pieces ? nullptr : pipe.AllocImages();
@@ -409,6 +421,7 @@ int main(int argc, char** argv) {
         const double t2 = Now();
         xyz.clear();
         size_t n = 0;
+        cloud.PrepareSafe(o, cl);   // safe cloud: the four windows in four threads (no-op when it is off)
         for (int k = 0; k < 4; ++k) n += cloud.Append(k, o, cl, &xyz);
         const double t3 = Now();
         if (it > 0) {

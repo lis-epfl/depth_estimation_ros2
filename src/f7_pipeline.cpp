@@ -1,5 +1,7 @@
+#include "hx_pool.h"
 #include "depth_estimation_ros2/f7_pipeline.hpp"
 
+#include <thread>
 #include <NvInfer.h>
 #include <cuda_runtime.h>
 #include <opencv2/imgproc.hpp>
@@ -121,15 +123,15 @@ struct GridCfg {
 int R8(double x) { return static_cast<int>(std::ceil(std::round(x * 1e6) / 1e6 / 8.0) * 8); }
 
 // The grid of the network at `scale` x 2.2 px/deg (1 = output grid, 2 = input grid), body-fixed view B224.
-GridCfg MakeGrid(int scale) {
+GridCfg MakeGrid(int scale, double hx = 1.0, int grid_w = 0) {
   GridCfg g{};
   const double pxd = f7::kPxd * scale, rad = 180.0 / f7::kPi;
   g.pxr = pxd * rad;
   g.PH = R8(120 * pxd); g.PW = R8(208 * pxd);
   g.H = g.PH; g.WIN = g.PH;
   g.K = f7::kK * scale;
-  g.RW = f7::kGridW * scale; g.RH = f7::kGridH * scale;
-  g.rpxr = g.pxr;
+  g.RW = (grid_w > 0 ? grid_w : f7::kGridW) * scale; g.RH = f7::kGridH * scale;
+  g.rpxr = g.pxr * hx;                                   // round 36: the columns may be finer than the rows and the windows
   const double pxd_a = f7::kPxdRows * scale;
   g.rpxr_a = pxd_a * rad;
   g.RHF = static_cast<int>(std::lround(g.RH * pxd / pxd_a));
@@ -159,6 +161,10 @@ struct F7Pipeline::Impl {
   std::unique_ptr<nvinfer1::IExecutionContext> context;
   cudaStream_t stream = nullptr;
   GridCfg g, gf;                 // output grid, fine (input) grid
+  bool hxon = false;             // round 36: the network on finer columns (Options::hx / grid_w)
+  GridCfg gx, gfx;               // ... its output grid and its input grid
+  void* hx = nullptr;            // ... their kernel handles
+  void* hfx = nullptr;
   void* h = nullptr;             // kernel handles
   void* hf = nullptr;
   void* refine = nullptr;        // fine refinement stage (null = off)
@@ -228,14 +234,17 @@ struct F7Pipeline::Impl {
 F7Pipeline::F7Pipeline(const Options& opt, const RigCalib& rig) : impl_(new Impl) {
   Impl& m = *impl_;
   m.opt = opt;
+  if (opt.grid_w % 32 != 0 || opt.grid_w < 0 || opt.grid_w > 512 || !(opt.hx >= 1.0 && opt.hx <= 4.0)) throw std::runtime_error("hx must be 1 .. 4 and grid_w a multiple of 32 up to 512");
   m.g = MakeGrid(1);
   m.gf = MakeGrid(2);
+  m.hxon = opt.hx != 1.0 || (opt.grid_w != 0 && opt.grid_w != f7::kGridW);
+  if (m.hxon) { m.gx = MakeGrid(1, opt.hx, opt.grid_w); m.gfx = MakeGrid(2, opt.hx, opt.grid_w); }
   if (m.gf.PH != f7::kPieceH || m.gf.PW != f7::kPieceW || m.g.H != f7::kWinH || m.g.WIN != f7::kWinW)
     throw std::runtime_error("internal: grid constants disagree");
 
   // ---- engine
   std::ifstream f(opt.engine_path, std::ios::binary);
-  if (!f) throw std::runtime_error("cannot open the TensorRT engine " + opt.engine_path + " (build it with scripts/build_engine.py)");
+  if (!f) throw std::runtime_error("cannot open the TensorRT engine " + opt.engine_path + " (run python3 scripts/download_models.py, or build it with scripts/build_engine.py)");
   std::vector<char> blob((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   m.runtime.reset(nvinfer1::createInferRuntime(m.logger));
   if (!m.runtime) throw std::runtime_error("TensorRT: createInferRuntime failed");
@@ -261,8 +270,10 @@ F7Pipeline::F7Pipeline(const Options& opt, const RigCalib& rig) : impl_(new Impl
       throw std::runtime_error(s.str());
     }
   };
-  const int gh4 = m.g.RH / 4, gw4 = m.g.RW / 4;                    // 56 x 72
-  const int ih = m.gf.RH / 4, iw = m.gf.RW / 4;                    // 112 x 144
+  const GridCfg& ge = m.hxon ? m.gx : m.g;                          // the engine's grids
+  const GridCfg& gef = m.hxon ? m.gfx : m.gf;
+  const int gh4 = ge.RH / 4, gw4 = ge.RW / 4;                      // 56 x 72
+  const int ih = gef.RH / 4, iw = gef.RW / 4;                      // 112 x 144
   expect("input_lr", nvinfer1::DataType::kHALF, {8, 48, ih, iw});
   expect("output_logit", nvinfer1::DataType::kFLOAT, {4, 64, gh4, gw4});
   expect("output_x3", nvinfer1::DataType::kFLOAT, {4, 3, gh4, gw4});
@@ -277,6 +288,12 @@ F7Pipeline::F7Pipeline(const Options& opt, const RigCalib& rig) : impl_(new Impl
   m.Alloc("rig", 16 * sizeof(float));
   m.Alloc("lr", static_cast<size_t>(8) * ih * iw * 48 * 2);
   m.Alloc("vl_fine", nf); m.Alloc("vr_fine", nf);
+  if (m.hxon) {   // round 36: the engine's input at finer columns has its own masks; the pipeline's own fine pair feeds the refinement stage
+    const size_t nx = static_cast<size_t>(4) * m.gx.RH * m.gx.RW, nfx = static_cast<size_t>(4) * m.gfx.RH * m.gfx.RW;
+    m.Alloc("vlx_fine", nfx); m.Alloc("vrx_fine", nfx);
+    m.Alloc("lr_std", static_cast<size_t>(8) * (m.gf.RH / 4) * (m.gf.RW / 4) * 48 * 2);
+    m.Alloc("dispx", nx * 4); m.Alloc("occx", nx * 4); m.Alloc("confx", nx * 4);
+  }
   m.Alloc("vl", ng); m.Alloc("vr", ng); m.Alloc("wr", ng);
   m.Alloc("disp", ng * 4); m.Alloc("occ", ng * 4); m.Alloc("conf", ng * 4); m.Alloc("dr", ng * 4);
   m.Alloc("logit", static_cast<size_t>(4) * 64 * gh4 * gw4 * 4);
@@ -301,6 +318,7 @@ F7Pipeline::F7Pipeline(const Options& opt, const RigCalib& rig) : impl_(new Impl
   };
   m.h = create(m.g, "grid");
   m.hf = create(m.gf, "fine");
+  if (m.hxon) { m.hx = create(m.gx, "gridx"); m.hfx = create(m.gfx, "finex"); }
   SphCheck(sph_set_disp_offset(m.h, opt.disp_offset), "sph_set_disp_offset");
 
   if (!m.context->setTensorAddress("input_lr", m.D("lr")) || !m.context->setTensorAddress("output_logit", m.D("logit")) ||
@@ -329,6 +347,7 @@ F7Pipeline::F7Pipeline(const Options& opt, const RigCalib& rig) : impl_(new Impl
       m.refine2 = frf_create(rb2.data(), rb2.size(), m.Alloc("refine_ws2", wsb2), wsb2, m.g.RH, m.g.RW, 4);
       if (!m.refine2) throw std::runtime_error("second refinement stage: " + std::string(frf_last_error()));
     }
+    if (!opt.side_model.empty() && m.hxon) throw std::runtime_error("refinement 4 does not run with finer columns (hx / grid_w)");
     if (!opt.side_model.empty()) {   // round 34, refinement 4: the side choice (needs this stage file and the protection detector)
       if (opt.protect_model.empty()) throw std::runtime_error("side_model (refinement 4) needs protect_model (the protection detector)");
       if (m.refine2) throw std::runtime_error("side_model (refinement 4) runs one stage only (no refine_model2)");
@@ -389,6 +408,8 @@ F7Pipeline::F7Pipeline(const Options& opt, const RigCalib& rig) : impl_(new Impl
     << " rows, area mode " << sph_area_mode(m.h) << "), input " << m.gf.RH << "x" << m.gf.RW << " from pieces " << m.gf.PH << "x" << m.gf.PW
     << ", windows " << m.g.H << "x" << m.g.WIN << ", gate " << (opt.gate ? "on" : "off") << ", blend " << (opt.blend ? "on" : "off") << ", fill "
     << opt.fill_radius;
+  if (m.hxon)   // round 36: the network's own input on finer columns
+    s << "; network at " << opt.hx << " x the column rate: its input " << m.gfx.RH << "x" << m.gfx.RW << " (pair windows of " << m.gx.RW << " columns)";
   if (m.refine) s << "; " << frf_describe(m.refine) << " [" << opt.refine_model << "]";
   if (m.refine2) s << "; then " << frf_describe(m.refine2) << " [" << opt.refine_model2 << "]";
   if (!m.refine && !opt.refine_model2.empty()) s << "; second stage " << opt.refine_model2 << " IGNORED (no first stage)";
@@ -434,7 +455,9 @@ bool F7Pipeline::ApplyMode(Options* o, const std::string& mode, const std::strin
   return false;
 }
 
-std::string F7Pipeline::EngineFileForMode(const std::string& mode) { return mode == "refine4" ? "f7_b224_s2d_t6s.plan" : "f7_b224_s2d.plan"; }
+std::string F7Pipeline::EngineFileForMode(const std::string& mode, const std::string& network) {
+  return network + (mode == "refine4" ? "_b224_s2d_t6s.plan" : "_b224_s2d.plan");
+}
 
 uint8_t* F7Pipeline::AllocPieces() { return static_cast<uint8_t*>(impl_->Pinned(4 * PiecePreprocessor::PieceBytes())); }
 
@@ -571,7 +594,12 @@ F7Pipeline::Output F7Pipeline::RunAny(const uint8_t* host, bool images, bool bgr
         throw std::runtime_error(std::string("fp_remap: ") + fp_last_error());
       if (marks) mark(&T.pieces_ms);
     }
-    SphCheck(sph_rectify_tex_s2d(m.hf, m.D("rig"), m.D("pieces"), m.D("lr"), m.D("vl_fine"), m.D("vr_fine"), st), "sph_rectify_tex_s2d");
+    if (m.hxon) {   // the engine's input at finer columns; the pipeline's own fine pair for the masks and the refinement stage
+      SphCheck(sph_rectify_tex_s2d(m.hfx, m.D("rig"), m.D("pieces"), m.D("lr"), m.D("vlx_fine"), m.D("vrx_fine"), st), "sph_rectify_tex_s2d (fine columns)");
+      SphCheck(sph_rectify_tex_s2d(m.hf, m.D("rig"), m.D("pieces"), m.D("lr_std"), m.D("vl_fine"), m.D("vr_fine"), st), "sph_rectify_tex_s2d");
+    } else {
+      SphCheck(sph_rectify_tex_s2d(m.hf, m.D("rig"), m.D("pieces"), m.D("lr"), m.D("vl_fine"), m.D("vr_fine"), st), "sph_rectify_tex_s2d");
+    }
     SphCheck(sph_geometry(m.h, m.D("rig"), st), "sph_geometry");
     SphCheck(sph_minpool2(m.D("vl_fine"), m.D("vl"), 4, m.g.RH, m.g.RW, st), "sph_minpool2");
     SphCheck(sph_minpool2(m.D("vr_fine"), m.D("vr"), 4, m.g.RH, m.g.RW, st), "sph_minpool2");
@@ -618,6 +646,14 @@ F7Pipeline::Output F7Pipeline::RunAny(const uint8_t* host, bool images, bool bgr
         }
       }
       if (marks) mark(&T.side_ms);
+    } else if (m.hxon) {   // the head on the fine-column grid, then back to the pipeline's grid: the nearest trusted fine column per pixel
+      SphCheck(sph_d2s(m.hx, m.D("logit"), m.D("x3"), m.opt.gate_ratio, m.opt.gate_diff, m.opt.gate_live, m.opt.gate ? 1 : 0, m.D("dispx"), m.D("occx"),
+                       m.D("confx"), st), "sph_d2s (fine columns)");
+      if (hx_pool(4, m.g.RH, m.g.RW, m.gx.RW, static_cast<float>(m.g.rpxr), static_cast<float>(m.gx.rpxr), 0.7f, static_cast<const float*>(m.D("dispx")),
+                  static_cast<const float*>(m.D("occx")), static_cast<const float*>(m.D("confx")), static_cast<float*>(m.D("disp")), static_cast<float*>(m.D("occ")),
+                  static_cast<float*>(m.D("conf")), static_cast<unsigned char*>(m.D("vl")), st) != 0)
+        throw std::runtime_error(hx_pool_error());
+      if (marks) mark(&T.head_ms);
     } else {
       SphCheck(sph_d2s(m.h, m.D("logit"), m.D("x3"), m.opt.gate_ratio, m.opt.gate_diff, m.opt.gate_live, m.opt.gate ? 1 : 0, m.D("disp"), m.D("occ"),
                        m.D("conf"), st), "sph_d2s");
@@ -626,9 +662,10 @@ F7Pipeline::Output F7Pipeline::RunAny(const uint8_t* host, bool images, bool bgr
     if (m.refine) {  // fine refinement of disp in place (between the head and the warp's row snap)
       if (m.opt.refine_debug) Check(cudaMemcpyAsync(m.D("disp_net"), m.D("disp"), db, cudaMemcpyDeviceToDevice, st), "debug copy");
       if (m.bstop) Check(cudaMemcpyAsync(m.D("disp_b"), m.D("disp"), db, cudaMemcpyDeviceToDevice, st), "band-stop input copy");
-      if (frf_run(m.refine, m.D("lr"), m.D("vl"), m.D("vr"), m.D("disp"), m.D("occ"), m.D("conf"), st) != 0)
+      void* lr_fine = m.hxon ? m.D("lr_std") : m.D("lr");   // the stage's fine pair: the pipeline's own grid
+      if (frf_run(m.refine, lr_fine, m.D("vl"), m.D("vr"), m.D("disp"), m.D("occ"), m.D("conf"), st) != 0)
         throw std::runtime_error(std::string("frf_run: ") + frf_last_error());
-      if (m.refine2 && frf_run(m.refine2, m.D("lr"), m.D("vl"), m.D("vr"), m.D("disp"), m.D("occ"), m.D("conf"), st) != 0)   // R28 cascade
+      if (m.refine2 && frf_run(m.refine2, lr_fine, m.D("vl"), m.D("vr"), m.D("disp"), m.D("occ"), m.D("conf"), st) != 0)   // R28 cascade
         throw std::runtime_error(std::string("frf_run (second stage): ") + frf_last_error());
       if (m.opt.refine4_debug && m.side) dbg("r4_stage", m.D("disp"), db, 0);
       if (m.opt.pass2_tau > 0.f &&   // round 34, refinement 4: the second, network-free smoothing pass on the stage's output
@@ -731,7 +768,77 @@ CloudBuilder::CloudBuilder(const RigCalib& rig) {
   }
 }
 
-size_t CloudBuilder::Append(int k, const F7Pipeline::Output& out, const CloudOptions& opt, std::vector<float>* xyz) const {
+// Round 36, the safe cloud: per pixel of window k that has a value but no trust, the value a safe point takes (0 = none).
+//   continue rule: the nearest of the CONTINUATIONS of the trusted surfaces around the pixel: along each of 8 window directions the
+//   first trusted pixel within R steps, continued linearly back to the pixel with its slope to the trusted pixel 3 steps behind it
+//   (a plane is linear in q along a window direction), kept within +-15 % of that first pixel; the largest of the up to 8 values.
+//   max rule (test only): the largest trusted q in the square window, as it is.
+void CloudBuilder::ComputeSafe(int k, const F7Pipeline::Output& out, const CloudOptions& opt) const {
+  const int H = f7::kWinH, W = f7::kWinW, R = opt.safe_fill_radius;
+  const size_t base = static_cast<size_t>(k) * H * W, n = static_cast<size_t>(H) * W;
+  const float* q = out.q + base;
+  const uint8_t* st = out.state + base;
+  const float* tr = out.trust + base;
+  const float K = static_cast<float>(f7::kK);
+  std::vector<float>& tq = trusted_[k];   // the trusted values (0 elsewhere)
+  std::vector<float>& sv = safe_[k];
+  tq.assign(n, 0.f); sv.assign(n, 0.f);
+  const float qlo = K / opt.range_max, qhi = K / opt.range_min;
+  for (size_t i = 0; i < n; ++i)
+    if (st[i] == 1 && tr[i] >= opt.trust_min && q[i] >= qlo && q[i] <= qhi) tq[i] = q[i];
+  if (opt.safe_fill_continue) {
+    static const int DX[8] = {1, -1, 0, 0, 1, 1, -1, -1}, DY[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+    for (int r = 0; r < H; ++r) {
+      for (int c = 0; c < W; ++c) {
+        const size_t i = static_cast<size_t>(r) * W + c;
+        if (st[i] == 0 || tq[i] > 0.f) continue;                 // no value at all, or trusted
+        float best = 0.f;
+        for (int d = 0; d < 8; ++d) {
+          for (int s = 1; s <= R; ++s) {
+            const int rr = r + s * DY[d], cc = c + s * DX[d];
+            if (rr < 0 || rr >= H || cc < 0 || cc >= W) break;
+            const float d1 = tq[static_cast<size_t>(rr) * W + cc];
+            if (!(d1 > 0.f)) continue;
+            const int r2 = rr + 3 * DY[d], c2 = cc + 3 * DX[d];
+            float d2 = d1;
+            if (r2 >= 0 && r2 < H && c2 >= 0 && c2 < W && tq[static_cast<size_t>(r2) * W + c2] > 0.f) d2 = tq[static_cast<size_t>(r2) * W + c2];
+            best = std::max(best, std::min(std::max(d1 - (d2 - d1) / 3.f * s, 0.85f * d1), 1.15f * d1));
+            break;
+          }
+        }
+        sv[i] = best;
+      }
+    }
+  } else {   // a separable sliding maximum
+    std::vector<float> tmp(n, 0.f), line(static_cast<size_t>(std::max(H, W)));
+    for (int r = 0; r < H; ++r) {
+      const float* src = &tq[static_cast<size_t>(r) * W];
+      for (int c = 0; c < W; ++c) {
+        float m = 0.f;
+        for (int j = std::max(0, c - R); j <= std::min(W - 1, c + R); ++j) m = std::max(m, src[j]);
+        tmp[static_cast<size_t>(r) * W + c] = m;
+      }
+    }
+    for (int c = 0; c < W; ++c) {
+      for (int r = 0; r < H; ++r) {
+        float m = 0.f;
+        for (int j = std::max(0, r - R); j <= std::min(H - 1, r + R); ++j) m = std::max(m, tmp[static_cast<size_t>(j) * W + c]);
+        line[r] = m;
+      }
+      for (int r = 0; r < H; ++r) sv[static_cast<size_t>(r) * W + c] = line[r];
+    }
+  }
+}
+
+void CloudBuilder::PrepareSafe(const F7Pipeline::Output& out, const CloudOptions& opt) const {
+  if (opt.safe_fill_radius <= 0) return;
+  std::thread t1([&] { ComputeSafe(1, out, opt); }), t2([&] { ComputeSafe(2, out, opt); }), t3([&] { ComputeSafe(3, out, opt); });
+  ComputeSafe(0, out, opt);
+  t1.join(); t2.join(); t3.join();
+  for (bool& b : safe_ready_) b = true;
+}
+
+size_t CloudBuilder::Append(int k, const F7Pipeline::Output& out, const CloudOptions& opt, std::vector<float>* xyz, std::vector<float>* safe_xyz) const {
   const int H = f7::kWinH, W = f7::kWinW, stride = std::max(1, opt.stride);
   const size_t base = static_cast<size_t>(k) * H * W;
   const float* q = out.q + base;
@@ -741,20 +848,35 @@ size_t CloudBuilder::Append(int k, const F7Pipeline::Output& out, const CloudOpt
   const float K = static_cast<float>(f7::kK);
   const float cx = centre_[k][0], cy = centre_[k][1], cz = centre_[k][2];
   const size_t before = xyz->size();
+  last_safe_[k] = 0;
+  const int R = opt.safe_fill_radius;
+  if (R > 0) {
+    if (!safe_ready_[k]) ComputeSafe(k, out, opt);   // not prepared for this set: this window alone
+    safe_ready_[k] = false;                          // one set, one use
+  }
+  const float* sv = R > 0 ? safe_[k].data() : nullptr;
   for (int r = 0; r < H; r += stride) {
     for (int c = 0; c < W; c += stride) {
       const size_t i = static_cast<size_t>(r) * W + c;
       if (st[i] == 0 || !(q[i] > 0.f)) continue;
+      float qi = q[i];
+      bool safe = false;
       if (st[i] == 2) {
-        if (!opt.keep_filled) continue;
+        if (!opt.keep_filled) {
+          if (sv && sv[i] > 0.f) { qi = sv[i]; safe = true; } else continue;
+        }
       } else if (tr[i] < opt.trust_min) {
-        continue;
+        if (sv && sv[i] > 0.f) { qi = sv[i]; safe = true; } else continue;
       }
-      const float range = K / std::max(q[i], 1e-3f);
+      const float range = K / std::max(qi, 1e-3f);
       if (range < opt.range_min || range > opt.range_max) continue;
       xyz->push_back(cx + ray[3 * i] * range);
       xyz->push_back(cy + ray[3 * i + 1] * range);
       xyz->push_back(cz + ray[3 * i + 2] * range);
+      if (safe) {
+        ++last_safe_[k];
+        if (safe_xyz) safe_xyz->insert(safe_xyz->end(), xyz->end() - 3, xyz->end());
+      }
     }
   }
   return (xyz->size() - before) / 3;

@@ -39,19 +39,31 @@ depth_estimation_node:
     # Depth MODE (README "Modes"): what runs after the cameras. Set by the launch argument depth_mode (default "refine"), NOT in this
     # file: an entry here would win over the launch argument (as for pointcloud_frame_id). For one drone it may go into
     # config/calibration/drone_params.yaml.
-    #   "f7"      the F7 network alone (no refinement stage): 36.4 ms of GPU per set on the Orin NX at 612 MHz.
-    #   "refine"  F7 + the fine refinement stage refine_model below (default f7_refine_r26_fast.frf): 38.4 ms. The fleet setting.
+    # (GPU times below: Orin NX at 612 MHz, the network at the standard column rate, columns:=1.)
+    #   "f7"      the network alone (no refinement stage): 36.4 ms of GPU per set.
+    #   "refine"  the network + the fine refinement stage refine_model below (default f7_refine_r26_fast.frf): 38.4 ms. The default.
     #   "refine4" F7 + refinement 4 (round 33's method: a learned choice of the foreground / background side at F7's upsampling head
     #             with a thin-structure veto, the round-28 stage with the learned protection mask of its rule, a second smoothing pass,
     #             a band-stop of the stage's correction and a same-surface window lookup), with its own engine
-    #             models/f7_b224_s2d_t6s.plan (made by scripts/download_models.py). 43.1 ms at 612 MHz: it does NOT keep 25 Hz at the
+    #             models/<network>_b224_s2d_t6s.plan (made by scripts/download_models.py), at the standard column rate. 43.1 ms at 612 MHz: it does NOT keep 25 Hz at the
     #             fleet's 612 MHz GPU cap (the node publishes 24 of 25 sets per second); 29.8 ms at 918 MHz. Development sets on the Orin, pixels off by more
     #             than 10 %: 0.3-7 m 4.72 % (refine 5.13 %), 8-12 m 9.14 % (refine 10.23 %); thin / wire / line detection better or
     #             equal. Its files and settings are fixed (refine_model / refine_model2 / protect_model / disp_offset are not used).
     # depth_mode: "refine"
+    #
+    # NETWORK, COLUMNS, SAFE CLOUD (README "Networks", "Finer columns", "Safe cloud"): set by the launch arguments network (default
+    # "f8"), columns (default "auto": 2 with network f8 in the modes f7 and refine, else 1) and safe_cloud (default "true"), NOT in
+    # this file: an entry here would win over the launch argument. Default since 2026-12-21: f8 at twice the column rate with the
+    # safe cloud, about 15 clouds per second on an Orin NX at 612 MHz; columns:=1 gives 25. The behaviour before that date is
+    # network:=f7 columns:=1 safe_cloud:=false.
+    # network: "f8"
+    # columns: 0.0            # 0 = the default of the network and the mode
+    # safe_cloud: true
+    # safe_fill_radius: 8     # window pixels (2.2 per degree) within which a trusted surface is looked for
 
     # TensorRT engine built on this machine by scripts/download_models.py (or scripts/build_engine.py). Default: the depth mode's engine
-    # in the models folder (the launch file passes <package>/models): f7_b224_s2d.plan (f7, refine) or f7_b224_s2d_t6s.plan (refine4).
+    # in the models folder (the launch file passes <package>/models): <network>_b224_s2d_c20.plan at twice the column rate (the
+    # default with f8), <network>_b224_s2d.plan at the standard rate, <network>_b224_s2d_t6s.plan for refine4.
     # engine_path: "/absolute/path/f7_b224_s2d.plan"
 
     # Learned fine refinement stage of depth mode "refine" (README "Fine refinement stage"): refines the disparity on the native 4.4 px/deg image pair after the

@@ -51,6 +51,13 @@ class F7Pipeline {
  public:
   struct Options {
     std::string engine_path;
+    // Round 36: the network sees the pairs `hx` times finer ALONG THE BASELINE (1 = 2.2 px/deg on its output grid,
+    // matching cells of 1.82 deg; 2 = cells of 0.91 deg) on `grid_w` output columns (0 = 288; a multiple of 32, at most 512): a
+    // window of grid_w / (2.2 hx) deg per pair. The engine must match: input_lr [8,48,112,grid_w/2]. The head's result is pooled
+    // back to the pipeline's own 288-column grid (the nearest trusted of the fine columns in a pixel), so the fine refinement, the
+    // warp and the merge into the camera windows run as they always did. Not with refinement 4.
+    double hx = 1.0;
+    int grid_w = 0;
     bool gate = true;          // gated hard selection in the head
     float gate_ratio = 1.5f, gate_diff = 1.0f, gate_live = 1e-3f;
     bool blend = true;         // weighted merge of the two runs of a camera
@@ -99,8 +106,11 @@ class F7Pipeline {
   //             the band-stop and the same-surface window lookup (ratio 1.1); its files and settings are fixed (overridden here).
   // ApplyMode sets the options of the mode (model files in models_dir); false + *err for an unknown mode.
   static bool ApplyMode(Options* o, const std::string& mode, const std::string& models_dir, std::string* err);
-  // The engine file of a mode in models/: "f7_b224_s2d.plan" (f7, refine), "f7_b224_s2d_t6s.plan" (refine4).
-  static std::string EngineFileForMode(const std::string& mode);
+  // The engine file of a mode in models/: "<network>_b224_s2d.plan" (f7, refine), "<network>_b224_s2d_t6s.plan" (refine4).
+  // Round 35: `network` = which weights of the same architecture: "f7" (round 19, synthetic training only) or "f8" (trained with real
+  // images); ROS parameter / launch argument network. The refinement stages are used with either.
+  static std::string EngineFileForMode(const std::string& mode, const std::string& network = "f7");
+  static bool KnownNetwork(const std::string& network) { return network == "f7" || network == "f8"; }
   F7Pipeline(const F7Pipeline&) = delete;
   F7Pipeline& operator=(const F7Pipeline&) = delete;
 
@@ -157,17 +167,35 @@ struct CloudOptions {
   float range_max = 40.0f;
   int stride = 1;             // every stride-th window pixel in both directions
   bool keep_filled = false;   // also keep pixels filled from a neighbour (state 2; their trust is 0, so trust_min is ignored)
+  // Round 36, the SAFE CLOUD: a pixel the network measured without trust (or that was only filled) gives a point all the same, at
+  // the NEAREST trusted range found within safe_fill_radius window pixels of it (0 = off). A map that clears every direction
+  // without points then keeps what the network is unsure about, next to the surface it may belong to.
+  int safe_fill_radius = 0;
+  // The fill rule. true: the nearest of the CONTINUATIONS of the surfaces around the pixel (along each of 8 window directions the
+  // first trusted pixel, continued linearly back to the pixel with its slope to the trusted pixel 3 steps behind it, kept within
+  // +-15 % of that first pixel). false: the largest trusted q in the square window as it is (test only: it pulls points in
+  // front of slanted surfaces).
+  bool safe_fill_continue = true;
 };
 
 class CloudBuilder {
  public:
   explicit CloudBuilder(const RigCalib& rig);
   // Appends x, y, z (float32) of camera cam's window to xyz; returns the number of points added.
-  size_t Append(int cam, const F7Pipeline::Output& out, const CloudOptions& opt, std::vector<float>* xyz) const;
+  // safe_xyz (optional): the safe points among them, a second time (for a look at what the safe cloud added).
+  size_t Append(int cam, const F7Pipeline::Output& out, const CloudOptions& opt, std::vector<float>* xyz, std::vector<float>* safe_xyz = nullptr) const;
+  // Safe cloud: the safe values of the four windows computed in four threads, for the Append() calls of this set (one use each).
+  // Without it Append() computes its own window. last_safe_points(): how many points of the last Append() calls were safe points.
+  void PrepareSafe(const F7Pipeline::Output& out, const CloudOptions& opt) const;
+  size_t last_safe_points() const { return last_safe_[0] + last_safe_[1] + last_safe_[2] + last_safe_[3]; }
 
  private:
   std::array<std::vector<float>, 4> rays_;  // [kWinH * kWinW * 3]
   std::array<std::array<float, 3>, 4> centre_;
+  void ComputeSafe(int cam, const F7Pipeline::Output& out, const CloudOptions& opt) const;
+  mutable std::array<std::vector<float>, 4> trusted_, safe_;   // safe cloud scratch, per window
+  mutable std::array<bool, 4> safe_ready_ = {false, false, false, false};
+  mutable std::array<size_t, 4> last_safe_ = {0, 0, 0, 0};
 };
 
 }  // namespace depth_estimation

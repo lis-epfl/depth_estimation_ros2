@@ -43,6 +43,14 @@ def launch_setup(context, *args, **kwargs):
     # depth mode (f7 | refine | refine4): set here from the launch argument; the parameter files do not set it (an entry under the
     # node's name in a parameter file would win over this value, as for pointcloud_frame_id; drone_params.yaml may, for one drone)
     params.append({'depth_mode': LaunchConfiguration('depth_mode').perform(context)})
+    # which weights (f7 | f8): from the launch argument, like depth_mode (a parameter file entry under the node's name would win)
+    params.append({'network': LaunchConfiguration('network').perform(context)})
+    # finer columns (auto | 1 | 2): the network's column rate on all four pairs (README "Finer columns"); auto (0 for the node) = 2 with
+    # network f8 in the modes f7 and refine, else 1
+    columns = LaunchConfiguration('columns').perform(context)
+    params.append({'columns': 0.0 if columns.lower() == 'auto' else float(columns)})
+    # the safe cloud (true | false): untrusted pixels become points next to the surface they may belong to (README "Safe cloud")
+    params.append({'safe_cloud': LaunchConfiguration('safe_cloud').perform(context).lower() in ('true', '1', 'on', 'yes')})
     params.append({'pointcloud_frame_id': LaunchConfiguration('pointcloud_frame_id').perform(context)})
     return [Node(
         package='depth_estimation_ros2',
@@ -65,6 +73,19 @@ def generate_launch_description():
         DeclareLaunchArgument('depth_mode', default_value='refine',
                               description='f7 (the network alone) | refine (+ the refinement stage, the fleet setting) | refine4 '
                                           '(+ refinement 4) (README "Modes")'),
+        DeclareLaunchArgument('network', default_value='f8',
+                              description='f8 (trained with real images; the default since 2026-12-21) | f7 (the first network, '
+                                          'synthetic training only) (README "Networks")'),
+        DeclareLaunchArgument('safe_cloud', default_value='true',
+                              description='true: every pixel the network measured without trust still gives a point, at the nearest '
+                                          'continuation of the trusted surfaces around it, so a map that clears directions without '
+                                          'points keeps what the network is unsure about; false: only trusted pixels give points '
+                                          '(README "Safe cloud")'),
+        DeclareLaunchArgument('columns', default_value='auto',
+                              description='auto | 1 | 2: the network at this multiple of the column rate on all four pairs. 2 finds '
+                                          'narrower obstacles at a lower rate (about 15 clouds per second on an Orin NX at 612 MHz '
+                                          'instead of 25). auto = 2 with network f8 in the modes f7 and refine, else 1 '
+                                          '(README "Finer columns")'),
         DeclareLaunchArgument('drone_params_file', default_value='',
                               description='Optional per-drone parameter file (default: config/calibration/drone_params.yaml if it exists)'),
         DeclareLaunchArgument('pointcloud_frame_id', default_value='drone_centroid',
