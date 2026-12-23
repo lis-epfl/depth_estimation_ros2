@@ -21,8 +21,11 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(ament_index_cpp REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rcl_interfaces REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(diagnostic_msgs REQUIRED)
+find_package(tf2_msgs REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs)
 find_package(yaml-cpp REQUIRED)
@@ -63,18 +66,32 @@ add_library(f7_depth STATIC
   src/sph_fused.cu
   src/fine_refine.cu
   src/fine_refine_lat.cu
+  src/fine_refine256.cu
+  src/direct_stages.cu
+  src/stem_kernel.cu
+  src/second_look.cu
   src/side_choice.cu
   src/band_stop.cu
   src/fisheye_pieces.cu
   src/hx_pool.cu
   src/f7_pipeline.cpp
+  src/fast_jpeg.cpp
+  src/engine_ops.cpp
   src/rig_calibration.cpp
+  src/calibration_watch.cpp
 )
 set_target_properties(f7_depth PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 target_compile_options(f7_depth PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
 target_include_directories(f7_depth PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_include_directories(f7_depth SYSTEM PUBLIC ${OpenCV_INCLUDE_DIRS} ${TENSORRT_INCLUDE_DIR})
-target_link_libraries(f7_depth PUBLIC ${OpenCV_LIBS} yaml-cpp ${TENSORRT_LIBRARY} CUDA::cudart)
+target_link_libraries(f7_depth PUBLIC ${OpenCV_LIBS} yaml-cpp ${TENSORRT_LIBRARY} CUDA::cudart ${CMAKE_DL_LIBS})
+
+# The kernels of the fast engine (parameter fast_engine) in a library of TensorRT plugins. The programs load it at run time, so a package built
+# with -DBUILD_ENGINE_OPS=OFF works too, with the standard engines only.
+option(BUILD_ENGINE_OPS "Build libdepth_engine_ops.so, the TensorRT plugins of the fast engine" ON)
+if(BUILD_ENGINE_OPS)
+  add_subdirectory(engine_ops)
+endif()
 
 add_executable(depth_offline src/tools/depth_offline.cpp)
 target_link_libraries(depth_offline f7_depth)
@@ -83,9 +100,30 @@ add_executable(depth_estimation_node
   src/depth_estimation_node.cpp
   src/depth_estimation.cpp
 )
-ament_target_dependencies(depth_estimation_node rclcpp sensor_msgs geometry_msgs ament_index_cpp)
+ament_target_dependencies(depth_estimation_node rclcpp rcl_interfaces sensor_msgs geometry_msgs diagnostic_msgs tf2_msgs ament_index_cpp)
 target_link_libraries(depth_estimation_node f7_depth ${cpp_typesupport_target})
 add_dependencies(depth_estimation_node ${PROJECT_NAME})
+
+# The calibration alarm against known truth (no camera, no GPU): calibration_watch_test config/calibration/example_kalibr_imucam_chain.yaml /tmp
+option(BUILD_CALIBRATION_WATCH_TEST "Build calibration_watch_test" OFF)
+if(BUILD_CALIBRATION_WATCH_TEST)
+  add_executable(calibration_watch_test test/calibration_watch_test.cpp)
+  target_link_libraries(calibration_watch_test f7_depth)
+endif()
+
+# The rule of max_rate_auto against simulated map builders (no ROS, no GPU): map_pace_test
+option(BUILD_MAP_PACE_TEST "Build map_pace_test" OFF)
+if(BUILD_MAP_PACE_TEST)
+  add_executable(map_pace_test test/map_pace_test.cpp)
+  target_include_directories(map_pace_test PRIVATE include)
+endif()
+
+# The rule of wait_for_pose against simulated poses (no ROS, no GPU): pose_wait_test
+option(BUILD_POSE_WAIT_TEST "Build pose_wait_test" OFF)
+if(BUILD_POSE_WAIT_TEST)
+  add_executable(pose_wait_test test/pose_wait_test.cpp)
+  target_include_directories(pose_wait_test PRIVATE include)
+endif()
 
 add_executable(fake_cameras src/tools/fake_cameras.cpp)
 ament_target_dependencies(fake_cameras rclcpp sensor_msgs)

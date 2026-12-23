@@ -53,6 +53,7 @@
 #include <vector>
 #include <algorithm>
 #include <cuda_fp16.h>
+#include "depth_estimation_ros2/direct_stages.h"   // round 37: ds_sph_view
 
 #define SPH_MAXW 1024     // max grid columns RW (sph_warp: one thread per column, one block per row)
 #define SPH_MAXT 8        // max fine rows averaged into one coarse row (RHF / RH up to 7)
@@ -94,6 +95,7 @@ struct SphGeo {           // the workspace's geometry block (rewritten by sph_ge
     int nrun[4];          // runs whose reference is camera k, in run order (2p + role)
     int runs[4][8];
 };
+static_assert(sizeof(SphPairGeo) == 124 && sizeof(SphGeo) == 640, "direct_stages.cu holds a copy of these two (PairGeo, Geo): change both");
 
 // workspace (caller-owned device memory): pair geometry, row-area table, angle tables (cos, sin) built once on the host
 struct SphLayout {
@@ -1142,6 +1144,16 @@ static void tex_free(SphHandle* h) {
 void sph_destroy(void* h) { tex_free((SphHandle*)h); delete (SphHandle*)h; }
 
 int sph_area_mode(void* h) { return h ? ((SphHandle*)h)->cfg.area_mode : -1; }
+
+// Round 37 (src/direct_stages.cu): the grid, the q constants and the device tables of a handle
+int sph_view(void* hv, struct ds_sph_view* o) {
+    SphHandle* h = (SphHandle*)hv;
+    if (!h || !o) return fail("sph_view: null argument");
+    const SphCfg& c = h->cfg;
+    o->H = c.H; o->WIN = c.WIN; o->RH = c.RH; o->RW = c.RW; o->rpxr = c.rpxr; o->rpxr_a = c.rpxr_a; o->irpxr = c.irpxr; o->K = c.K;
+    o->geo = h->ws + h->L.geo; o->col = h->ws + h->L.col; o->wrow = h->ws + h->L.wrow; o->wcol = h->ws + h->L.wcol;
+    return 0;
+}
 
 // R19 FINAL body-fixed view (code/bfgeo.py): piece / window rows centred on elevation el_c, pair frames turned about their baselines by
 // alpha_c (both rad; 0, 0 = the levelled geometry as before). Re-uploads the window-row table (synchronous: call at setup, outside graphs).

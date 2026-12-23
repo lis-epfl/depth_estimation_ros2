@@ -3,12 +3,15 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include <opencv2/core.hpp>
 
+#include "depth_estimation_ros2/fast_jpeg.hpp"
+#include "depth_estimation_ros2/own_or_fill.hpp"
 #include "depth_estimation_ros2/rig_calibration.hpp"
 
 namespace depth_estimation {
@@ -40,11 +43,30 @@ class PiecePreprocessor {
   std::array<Cam, 4> cams_;
 };
 
+// ------------------------------------------------------------------------------------------ camera images for the GPU --
+// The packed image that the GPU preprocessing reads, BGR (channels 3) or BGRA (channels 4, the fast engine), into dst. Both functions may
+// run in threads that live for one image only. cv::cvtColor may not: OpenCV keeps about 800 bytes for every thread that has called one of
+// its parallel functions until the process ends.
+void PackImage(const cv::Mat& image, PiecePreprocessor::Encoding enc, int channels, uint8_t* dst);
+// "", or why a compressed image is not whole: empty, or a JPEG / PNG without its end marker. The decoders fill the rows that are missing in a file
+// that was cut off, and report nothing. (Damage inside the picture data cannot be told: OpenCV does not pass the decoder's warnings on.)
+std::string IncompleteImage(const uint8_t* data, size_t bytes);
+// PackImage from a compressed image, which must be whole and have W x H pixels. scratch (channels 4 only): an image that the caller keeps for this camera.
+// Returns "", or what is wrong with the image; then dst is not to be used.
+std::string DecodeImage(const uint8_t* data, size_t bytes, int W, int H, int channels, cv::Mat* scratch, uint8_t* dst);
+// The same for BGRA with the fast decoder (fast_jpeg.hpp; helper: its second thread, may be null) first: the same pixels and the same refusals, sooner.
+std::string DecodeImageFast(FastJpeg* jpeg, const FastJpeg::Helper& helper, const uint8_t* data, size_t bytes, int W, int H, cv::Mat* scratch, uint8_t* dst);
+// Does the fast decoder give OpenCV's pixels here, bit for bit, for a W x H picture in the cameras' form, as a whole and with only these blocks
+// (FastJpeg::Only) of it? "" = yes, else what is wrong.
+std::string CheckFastJpeg(int W, int H, const std::vector<std::vector<uint8_t>>& parts = {});
+
 // ---------------------------------------------------------------------------------------------------------- GPU pipeline --
 struct F7Timing {
   double upload_ms = 0, pieces_ms = 0, rectify_ms = 0, engine_ms = 0, head_ms = 0, warp_ms = 0, merge_ms = 0, download_ms = 0, total_ms = 0;
   double refine_ms = 0;        // fine refinement stage (0 when it is off; refinement 4: with its second pass and band-stop)
   double side_ms = 0;          // refinement 4: protection detector + side choice after the head (0 when off)
+  int look_pair = -1, look_row = 0;   // where the second look of this set was (pair, first native row); -1: none, or its readings were not used
+  double broken = 0;           // direct form: share (0..1) of the network's output with numbers that are not finite (a sound run: 0)
 };
 
 class F7Pipeline {
@@ -68,6 +90,10 @@ class F7Pipeline {
     // disparity of the 4 runs on the native 4.4 px/deg image pair after the head, before the warp. Empty = off (the pipeline is then
     // exactly the one without the stage).
     std::string refine_model;
+    // Set by ApplyMode when refine_model was "auto" or empty: the stage follows the engine. SetFast then takes the stage that was trained
+    // behind the fast engine's network (refine_auto_dir/f7_refine_r37c2b.frf) in place of f7_refine_r26_fast.frf.
+    bool refine_auto = false;
+    std::string refine_auto_dir;
     // R28 cascade: an optional SECOND stage file applied after the first one, on its output ("" = off; needs refine_model)
     std::string refine_model2;
     // Round 30: optional LEARNED PROTECTION MASK of the stage's no-decrease rule (a .fpd file from scripts/export_protect.py; "" = off,
@@ -80,7 +106,7 @@ class F7Pipeline {
     // engine's systematic offset against the network it was built from (shipped Orin engine: +0.0165, measured on the development sets;
     // round 23). 0 = off (output exactly as without it).
     float disp_offset = 0.f;
-    // Round 34, REFINEMENT 4 (README "Modes"; round 33's C7): the learned side choice at the head, a .fsc file from scripts/export_side.py
+    // Round 34, REFINEMENT 4 (docs/how_it_works.md; round 33's C7): the learned side choice at the head, a .fsc file from scripts/export_side.py
     // ("" = off). Needs refine_model = the stage file it was trained with (its encoder is the side choice's image encoder: checked) and
     // protect_model = the protection detector. With it the head step uses the side-mass rule at gated pixels, the detector runs densely on
     // that head output (its first mask -> the stage's rule at the .fsc's threshold, its second mask -> the side choice's veto), the side
@@ -93,13 +119,30 @@ class F7Pipeline {
     bool refine4_debug = false;  // keep copies after the refinement-4 steps (Debug names r4_c5 [disp, occ, conf], r4_mask, r4_side
                                  // [disp, occ, conf], r4_code, r4_stage, r4_pass2, r4_bs, r4_feat (with side_features))
     bool side_features = false;  // refinement 4 debug: keep the side choice's 55 inputs of every wide-gated pixel (r4_feat)
+    // Round 37, the FAST FORM (docs/engines.md; SetFast() switches both parts on):
+    // engine_ops: the engine contains the network's own CUDA kernels as TensorRT plugins, so libdepth_engine_ops.so is loaded first
+    // (engine_ops.hpp; engine_ops_file "" = its default place).
+    bool engine_ops = false;
+    std::string engine_ops_file;
+    // direct: the DIRECT form of the stages around the engine (src/direct_stages.cu), for the network at twice the column rate (hx 2,
+    // grid_w 512) in the modes f7 and refine: one kernel samples the raw camera images straight onto the network's input and the refinement
+    // stage's grey pair (no blurred image, no pieces, one rectification), the grid is the network's window (224 x 256), the head and the
+    // column choice are one kernel, the merge uses a precomputed lookup and writes to host memory. Camera input only (EnableGpuPieces +
+    // RunImages with 4-channel BGRA images: image_channels()); the rig is fixed (no SetRig). The engine may take the pair at twice the
+    // column rate (input_lr [8,48,112,256], as the standard one) or at the native rate ([8,24,112,256]), may have the left half of its
+    // input as a second input input_l (bound to the same memory), and may give the logits as fp16 HWC8.
+    bool direct = false;
+    // An engine may also start BEHIND THE STEM (inputs stem_<checksum of the .stm file> and guide_<the same>): the stem and the head's
+    // guide convolution then run as CUDA kernels (src/stem_kernel.cu) with the weights of this .stm file ("" = <engine without .plan>.stm).
+    std::string stem_model;
   };
   F7Pipeline(const Options& opt, const RigCalib& rig);
   ~F7Pipeline();
 
-  // Round 34: the three depth MODES (README "Modes"; ROS parameter / launch argument depth_mode):
+  // Round 34: the three depth MODES (docs/how_it_works.md; ROS parameter / launch argument depth_mode):
   //   "f7"      the network alone (no refinement stage)
-  //   "refine"  + the refinement stage refine_model (default models/f7_refine_r26_fast.frf; refine_model / refine_model2 /
+  //   "refine"  + the refinement stage refine_model (default "auto": models/f7_refine_r26_fast.frf with a standard engine,
+  //             models/f7_refine_r37c2b.frf with the fast one; refine_model / refine_model2 /
   //             protect_model as given)
   //   "refine4" refinement 4: the t6s engine (EngineFileForMode), the stage models/f7_refine_r28_xsm65_p1.frf with the protection
   //             detector models/f7_protect_r30.fpd and the side choice models/f7_side_r33.fsc, the second smoothing pass (tau 0.15),
@@ -107,10 +150,19 @@ class F7Pipeline {
   // ApplyMode sets the options of the mode (model files in models_dir); false + *err for an unknown mode.
   static bool ApplyMode(Options* o, const std::string& mode, const std::string& models_dir, std::string* err);
   // The engine file of a mode in models/: "<network>_b224_s2d.plan" (f7, refine), "<network>_b224_s2d_t6s.plan" (refine4).
-  // Round 35: `network` = which weights of the same architecture: "f7" (round 19, synthetic training only) or "f8" (trained with real
-  // images); ROS parameter / launch argument network. The refinement stages are used with either.
+  // `network` = which version of the network (ROS parameter / launch argument network): "f7" (synthetic training only), "f8" (trained with real
+  // images) or "f9" (trained further, with zeros in 26 layers and 8-bit numbers throughout). f7 and f8 are standard TensorRT engines; f9 exists as a fast
+  // engine only (FastEngineFile), so for "f9" the file named here is the one of f8: it takes over where f9 cannot run.
   static std::string EngineFileForMode(const std::string& mode, const std::string& network = "f7");
-  static bool KnownNetwork(const std::string& network) { return network == "f7" || network == "f8"; }
+  static bool KnownNetwork(const std::string& network) { return network == "f7" || network == "f8" || network == "f9"; }
+  // Round 37, the fast form: network f9. FastEngineFile: its engine file in models/ ("" = there is none for this network, mode and column rate);
+  // IsFastEngineFile: the name of a file says that it is one (*_ops.plan). WhyNotFast: "" if the fast form can run these options, else
+  // what it does not support, in words. SetFast switches it on.
+  // second_look (docs/how_it_works.md): the engine for five pairs per run; the pipeline sees in the engine how many it takes.
+  static std::string FastEngineFile(const std::string& mode, const std::string& network, double columns, bool second_look = false);
+  static bool IsFastEngineFile(const std::string& file);
+  static std::string WhyNotFast(const Options& o);
+  static void SetFast(Options* o, const std::string& engine_path);
   F7Pipeline(const F7Pipeline&) = delete;
   F7Pipeline& operator=(const F7Pipeline&) = delete;
 
@@ -140,9 +192,16 @@ class F7Pipeline {
   void EnableGpuPieces(const RigCalib& rig, const std::array<cv::Mat, 4>& keep);
   int image_width() const;
   int image_height() const;
-  // Page-locked host buffer for the four decoded images [4, H, W, 3] (8 bit, BGR or RGB).
+  int image_channels() const;      // 3 (BGR / RGB), or 4 (BGRA) in the direct form
+  // Page-locked host buffer for the four decoded images [4, H, W, image_channels()] (8 bit; BGR or RGB, in the direct form BGRA).
   uint8_t* AllocImages();
   Output RunImages(const uint8_t* images, bool bgr, F7Timing* timing = nullptr);
+  // Direct form: the blocks of 16 x 16 pixels of camera `cam`'s image that the network's input is made of ([H / 16][W / 16], 0 = this block is not looked at:
+  // outside the pairs' views, the lens limit or the body mask).
+  const std::vector<uint8_t>& ReadBlocks(int cam) const;
+  // Proves it on this machine: two runs on noise that differ in all the other blocks must have the same input, bit for bit. images: a buffer of AllocImages()
+  // (black afterwards). "" = proved.
+  std::string CheckReadBlocks(uint8_t* images);
 
   // Diagnostics: copies an internal device buffer to the host. Names: "lr" (engine input, fp16 [8,112,144,48]), "disp", "occ",
   // "conf", "dr" (float32 [4,224,288]), "vl", "vr", "wr" (uint8 [4,224,288]), "logit", "x3" (engine outputs, float32); with the
@@ -154,8 +213,31 @@ class F7Pipeline {
   std::string Describe() const;
   bool UsesCudaGraph() const;
 
+  // Round 37, checks of the network's output.
+  // SelfTest (direct form, after EnableGpuPieces), two parts. The engine, its kernels, the head and the refinement stage measure four made-up
+  // image pairs of known disparity, a nearer square in each. Then the whole path runs on camera pictures of a made-up room, drawn with the rig's
+  // calibration: the network's input must be what the calibration and the pictures give (colours reach 0 and 255), the points must lie on
+  // the walls. "" = passed (*report: the numbers for the log), else what is wrong: an engine, a graph, a kernel library or weights that do
+  // not belong together, a wrong sampling of the images, or a GPU that computes wrongly. The first AllocImages() is part of it (its buffer is handed out by the next call).
+  std::string SelfTest(std::string* report);
+  // The share (0..1) of an output that a failing GPU or engine spoilt. The stages behind the network turn numbers that are not finite into
+  // "no value, no trust"; the direct form counts them where they appear (t.broken). The standard form cannot tell them from the far sky next
+  // to an edge, which looks the same (up to 0.4 % of the pixels): there only an output counts that is like this at more than half of its pixels.
+  static double BrokenShare(const Output& out, const F7Timing& t);
+  // The same from counts per camera window (0..3), which may be made in several threads: pixels with a measured value, those with numbers that are not
+  // finite, those with value and trust 0, and those trusted at least trust_min.
+  struct Counts {
+    int measured = 0, broken = 0, empty = 0, trusted = 0;
+  };
+  static Counts Count(const Output& out, int window, float trust_min);
+  static double BrokenShare(const std::array<Counts, 4>& windows, const F7Timing& t);
+
  private:
   Output RunAny(const uint8_t* host, bool images, bool bgr, F7Timing* timing);
+  void EnableDirect(const RigCalib& rig, const std::array<cv::Mat, 4>& keep);
+  Output RunDirect(const uint8_t* host, F7Timing* timing);
+  std::string CameraTest(std::string* report);
+  void* DirectNetwork(const std::function<void(double*)>& mark, F7Timing* T);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
@@ -176,6 +258,26 @@ struct CloudOptions {
   // +-15 % of that first pixel). false: the largest trusted q in the square window as it is (test only: it pulls points in
   // front of slanted surfaces).
   bool safe_fill_continue = true;
+  // Own reading or safe value, decided per pixel by what lies around it instead of by one trust limit (own_or_fill.hpp). With the
+  // safe cloud only; surface, base and radius of the rule are taken from trust_min and safe_fill_radius. false: the rule of round 36.
+  bool own_rule = false;
+  OwnRule rule;
+  // SPARSE safe points (own_rule only). The fleet's map builder stops a clearing ray at a voxel with one point and marks a voxel as occupied
+  // from ten points on. A point that is only there because the network is unsure should do the first, not the second: of the points named
+  // here at most one per cell of sparse_cell metres (body frame, the four windows together) is kept; 0 = off (all of them).
+  float sparse_cell = 0.f;    // [m]
+  float sparse_trust = 1.f;   // uncertain own readings (use 4 and 5) below this trust; 1 = all of them
+  float stop_factor = 1.f;    // such a thinned point inside rule.near_range stands at this share of the distance read: in rooms with blank walls every fourth to fifth of these
+                              // readings is too FAR, behind the true surface it would let the ray through, and a point that marks no obstacle may stand nearer at no cost
+  // A thinned point at the nearest continuation of the surfaces around where the pixel's point stands behind it: a safe value that the straight condition keeps back, or an own reading that only a
+  // lowered limit accepts (own_or_fill.hpp, front). With it no ray of the map ends more than 0.1 m farther away than with one trust limit
+  // for every pixel (measured for surfaces inside 4 m: at most one in 5,000 does; farther out 2 % of the distance are allowed)
+  bool front_stops = false;
+  float front_gap = 0.1f;     // [m] only where it lies at least this much nearer (half a voxel of the map; for own readings rule.guard_gap as well)
+  bool sparse_edge = true;    // safe values in place of a trusted reading beside a nearer surface (use 7). All of them would thicken every edge by 1 - 2 pixels: on December flights
+                              // 25 % more false voxels per cloud; as single points they end the ray as well
+  bool sparse_weak = false;   // safe values that rest on little (use 3)
+  bool sparse_fill = false;   // all safe values (use 2 and 3)
 };
 
 class CloudBuilder {
@@ -187,13 +289,32 @@ class CloudBuilder {
   // Safe cloud: the safe values of the four windows computed in four threads, for the Append() calls of this set (one use each).
   // Without it Append() computes its own window. last_safe_points(): how many points of the last Append() calls were safe points.
   void PrepareSafe(const F7Pipeline::Output& out, const CloudOptions& opt) const;
+  // The most points that a window can give: with own_rule a pixel can have two (its safe value and an uncertain reading in front of it)
+  static constexpr size_t kMost = 2 * static_cast<size_t>(f7::kWinH) * f7::kWinW;
+  // The same points as Append() into memory of the caller (xyz, and safe_xyz unless null: room for kMost points each), for one thread per
+  // window: calls for different windows may run at the same time. Then Thin(), if there are sparse points.
+  size_t Window(int cam, const F7Pipeline::Output& out, const CloudOptions& opt, float* xyz, float* safe_xyz = nullptr, size_t* safe_points = nullptr) const;
+  // Sparse points (CloudOptions::sparse_cell) after the four Window() calls of a set, in one thread because the windows share the cells: takes those out whose cell already has
+  // one. xyz, safe_xyz (null: none): where Window() wrote the windows' points; points, safe_points: how many there are, before and after. What stays keeps its order.
+  void Thin(const CloudOptions& opt, const std::array<float*, 4>& xyz, const std::array<float*, 4>& safe_xyz, std::array<size_t, 4>* points, std::array<size_t, 4>* safe_points) const;
   size_t last_safe_points() const { return last_safe_[0] + last_safe_[1] + last_safe_[2] + last_safe_[3]; }
 
  private:
   std::array<std::vector<float>, 4> rays_;  // [kWinH * kWinW * 3]
   std::array<std::array<float, 3>, 4> centre_;
   void ComputeSafe(int cam, const F7Pipeline::Output& out, const CloudOptions& opt) const;
+  size_t Points(int cam, const F7Pipeline::Output& out, const CloudOptions& opt, float* xyz, float* safe_xyz) const;
+  size_t RulePoints(int cam, const F7Pipeline::Output& out, const CloudOptions& opt, float* xyz, float* safe_xyz) const;   // Points() with own_rule
   mutable std::array<std::vector<float>, 4> trusted_, safe_;   // safe cloud scratch, per window
+  mutable std::array<std::vector<uint8_t>, 4> use_;            // own_rule: what the pixel's point is (own_or_fill.hpp)
+  mutable std::array<std::vector<float>, 4> around_, front_;   // own_rule: scratch of OwnOrFill; its points in front of a safe value (front_stops)
+  struct Sparse { uint32_t at, safe; };                         // a point to be thinned: its place among the window's points and among its safe points
+  mutable std::array<std::vector<Sparse>, 4> sparse_;
+  void ThinWindow(int cam, const CloudOptions& opt, float* xyz, float* safe_xyz, size_t* points) const;
+  bool CellTaken(float x, float y, float z, float cell) const;   // sparse safe points: true if this set already has a sparse point in the cell
+  void EmptyCells() const;
+  mutable std::vector<uint8_t> cell_;                            // one byte per cell of a box of +-6 x 6 x 3 m around the body (outside: every point stays)
+  mutable std::vector<size_t> cell_list_;                        // the cells in use, to empty them again
   mutable std::array<bool, 4> safe_ready_ = {false, false, false, false};
   mutable std::array<size_t, 4> last_safe_ = {0, 0, 0, 0};
 };

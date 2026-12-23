@@ -4,8 +4,9 @@
   <name>depth_estimation_ros2</name>
   <version>2.0.0</version>
   <description>
-    Omnidirectional depth for the OmniNxt four-fisheye rig at 25 Hz on a Jetson Orin NX: the F7 network (TensorRT) with
-    CUDA rectification and merge kernels. Publishes point clouds in the body frame.
+    360-degree depth for a quadcopter with four fisheye cameras on a Jetson Orin NX: a stereo network (TensorRT) with CUDA
+    kernels. Publishes one point cloud in the drone's frame: 15 per second, or one for every set of pictures (30 per second)
+    while a cured map builder keeps up.
   </description>
   <maintainer email="user@example.com">Your Name</maintainer>
   <license>Apache-2.0</license>
@@ -18,8 +19,11 @@
   <member_of_group>rosidl_interface_packages</member_of_group>
 
   <depend>rclcpp</depend>
+  <depend>rcl_interfaces</depend>
   <depend>sensor_msgs</depend>
   <depend>geometry_msgs</depend>
+  <depend>diagnostic_msgs</depend>
+  <depend>tf2_msgs</depend>
   <depend>ament_index_cpp</depend>
   <depend>libopencv-dev</depend>
   <depend>yaml-cpp</depend>

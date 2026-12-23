@@ -1,6 +1,6 @@
 // depth_offline: the node's pipeline on image files, without ROS. For checks, benchmarks and debugging.
 //
-//   depth_offline --engine f7.plan --calib kalibr_imucam_chain.yaml [--lens-terms lens_terms.env] [--theta-max a,b,c,d]
+//   depth_offline (--engine FILE.plan | --models DIR) --calib kalibr_imucam_chain.yaml [--lens-terms lens_terms.env] [--theta-max a,b,c,d]
 //                 [--fov-limit-deg 103] [--mask-dir DIR] [--trust-min 0.9] [--stride 1] [--iters N] [--stage-timing]
 //                 [--dump name,name,...] [--tables PREFIX] [--refine-model f7_refine.frf [--refine-debug]] [--disp-offset px]
 //                 (--images cam0 cam1 cam2 cam3 --out PREFIX | --list FILE)
@@ -11,11 +11,33 @@
 //   PREFIX_trust.bin  float32 [4,264,264]
 //   PREFIX_cloud.bin  float32 [n,3]         points in the body frame (trust / range / stride options applied)
 //   PREFIX_<name>.bin for every --dump name (see F7Pipeline::Debug; "pieces" = the RGBA pieces [4,528,920,4])
+// --cloud node: the cloud exactly as the node publishes it with config/depth_omninxt_params.yaml: trust 0.7, safe cloud (radius 8), and with network f9 (or its
+//   engine) own reading or safe value, stop points (docs/how_it_works.md), a covered camera (--covered-voxel 0.2). Without it: the trusted pixels only, at
+//   --trust-min 0.9. Either way every part can be set by itself: --trust-min T, --safe-fill PIXELS, --own-rule 0|1, --safe-near M, --safe-near-trust T, --safe-near-trust-filled T,
+//   --safe-sparse CELL_M, --safe-sparse-trust T, --safe-stop-factor F, --safe-front-stops true|false, --safe-front-gap M, --safe-guard-gap M,
+//   --safe-sparse-edge|weak|fill true|false.
 // --tables PREFIX writes the piece tables PREFIX_cam<k>_{mapx,mapy}.bin (float32 [528,920]) and _ok.bin (uint8) and exits.
-// --iters N repeats the last set N times and prints timing statistics. --cpu-pieces: make the pieces on the CPU (OpenCV) instead of the
+// --view 8|4: prints what the body masks hide of the view and what ~/get_camera_info reports with camera_info_vfov_deg 0 and that many
+// camera_info_cones (needs --calib, reads --mask-dir, no engine) and exits.
+// --covered-voxel V: the node's covered_camera_voxel (default 0 = off): a camera whose picture shows nothing (its contrast is printed) and a pair that measures
+//   next to nothing (the trusted share of every pair is printed), with the node's
+//   default view of 110 x 100 deg, or with --covered-cones 8|4 the view worked out from the calibration (camera_info_vfov_deg 0).
+// --iters N repeats the last set N times, prints timing statistics and in how many repetitions the output differed from the first run in
+// any byte (0 is right). --cpu-pieces: make the pieces on the CPU (OpenCV) instead of the
 // GPU; --no-graph: launch the GPU stages one by one; --stage-timing: time every GPU stage (synchronises after each).
 // --protect-model FILE [--protect-thr T]: round 30's learned protection mask of the stage's rule (scripts/export_protect.py; T <= 0 or
 //   absent: the file's threshold); needs --refine-model.
+// Without --engine: the node's own choice of the engine in DIR for --network f9|f8|f7 (default f8), --mode (default refine) and --columns
+//   (default 0 = the node's rule). --fast auto|true|false = the node's parameter fast_engine (round 37, docs/engines.md): the engine
+//   with the network's own kernels and the direct stages around it. auto (default): for network f9, or for an engine file *_ops.plan;
+//   true: for any engine given with --engine; false: never (with network f9: the engine of f8 in its place). --engine-ops FILE: another kernel library.
+//   There is no fall-back here: what cannot run is an error. --self-test: the node's start-up check of the fast engine first.
+// --calibration-watch FILE: the node's calibration alarm (docs/calibration_and_masks.md) over the sets of the list, which are taken to be one second apart: one line per set
+//   in FILE, the verdict on the ten sets that end with it. --row-map FILE: with this row map. --write-row-map FILE: makes the row map of the list's sets (some minutes of a
+//   flight right after the calibration, one set per second).
+// --second-look (with --models): the fast engine for five pairs per run (docs/how_it_works.md). Its place comes from the set before in
+//   the list: a set that stands alone has to be given twice.
+// --fast-decode (with the fast engine): the images through the package's own JPEG decoder, as with the node's parameter fast_decode; the outputs are the same.
 // --mode f7|refine|refine4 --models DIR (round 34): the node's depth modes (F7Pipeline::ApplyMode; model files in DIR; the engine is still
 //   --engine: the t6s engine for refine4). Refinement 4's parts one by one: --side-model FILE (scripts/export_side.py; needs --refine-model
 //   and --protect-model), --pass2-tau T, --band-stop, --seg-ratio R; --refine4-debug keeps copies after its steps (--dump r4_c5,r4_mask,
@@ -35,7 +57,10 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <time.h>
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -50,7 +75,11 @@
 #include <string>
 #include <vector>
 
+#include "depth_estimation_ros2/view_cones.hpp"
+#include "depth_estimation_ros2/calibration_watch.hpp"
+#include "depth_estimation_ros2/covered_camera.hpp"
 #include "depth_estimation_ros2/f7_pipeline.hpp"
+#include "depth_estimation_ros2/workers.hpp"
 
 using namespace depth_estimation;
 
@@ -72,6 +101,12 @@ std::vector<std::string> Split(const std::string& s, char sep) {
 }
 
 double Now() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+double ThreadCpuMs() {
+  timespec t;
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+  return 1e3 * t.tv_sec + 1e-6 * t.tv_nsec;
+}
 
 struct Stats {
   std::vector<double> v;
@@ -253,7 +288,7 @@ int main(int argc, char** argv) {
         cpu_pieces = true;
       } else if (k == "--refine-debug") {
         refine_debug = true;
-      } else if (k == "--band-stop" || k == "--refine4-debug" || k == "--side-features") {
+      } else if (k == "--band-stop" || k == "--refine4-debug" || k == "--side-features" || k == "--self-test" || k == "--fast-decode" || k == "--second-look") {
         flags[k.substr(2)] = true;
       } else if (k == "--images") {
         for (int j = 0; j < 4 && i + 1 < argc; ++j) images.push_back(argv[++i]);
@@ -270,6 +305,8 @@ int main(int argc, char** argv) {
     CalibOptions co;
     co.fov_limit_deg = std::stod(get("fov-limit-deg", "103"));
     co.lens_terms_file = get("lens-terms", "");
+    if (!a.count("lens-terms") && !LensTermsBeside(a["calib"]).empty())
+      std::fprintf(stderr, "note: %s belongs to this calibration and is NOT used here (the node uses it): --lens-terms\n", LensTermsBeside(a["calib"]).c_str());
     if (a.count("theta-max")) {
       const auto t = Split(a["theta-max"], ',');
       if (t.size() != 4) throw std::runtime_error("--theta-max needs 4 values");
@@ -286,6 +323,7 @@ int main(int argc, char** argv) {
       for (int k = 0; k < 4; ++k) {
         keep[k] = cv::imread(a["mask-dir"] + "/cam" + std::to_string(k) + ".png", cv::IMREAD_GRAYSCALE);
         if (keep[k].empty()) throw std::runtime_error("cannot read " + a["mask-dir"] + "/cam" + std::to_string(k) + ".png");
+        if (keep[k].cols != rig.cam[k].width || keep[k].rows != rig.cam[k].height) throw std::runtime_error("the mask of cam" + std::to_string(k) + " has another size than the camera");
         cv::threshold(keep[k], keep[k], 127, 255, cv::THRESH_BINARY);
       }
     }
@@ -298,6 +336,16 @@ int main(int argc, char** argv) {
         WriteBin(p + "_ok.bin", t.ok.data(), t.ok.size());
       }
       std::printf("tables written to %s_cam*\n", a["tables"].c_str());
+      return 0;
+    }
+
+    if (a.count("view")) {
+      std::array<const uint8_t*, 4> mask;
+      for (int k = 0; k < 4; ++k) mask[k] = keep[k].empty() ? nullptr : keep[k].data;
+      const HiddenView hidden = HiddenByMasks(rig, mask);
+      std::printf("the body masks hide %.2f %% of the view, %.2f %% of what lies 12 to 42 deg below the horizon\n", 100 * hidden.all, 100 * hidden.floor);
+      for (const ViewCone& c : MeasuredView(rig, mask, std::stoi(a["view"])))
+        std::printf("view_%d: from (%.4f, %.4f, %.4f) m, azimuth %.2f deg, tilt %.2f deg, hfov %.2f deg, vfov %.2f deg (%.1f .. %.1f deg above the horizontal)\n", c.index, c.centre[0], c.centre[1], c.centre[2], std::remainder(c.azimuth, 2 * f7::kPi) * 180 / f7::kPi, c.tilt_deg, c.hfov_deg, c.vfov_deg, c.tilt_deg - c.vfov_deg / 2, c.tilt_deg + c.vfov_deg / 2);
       return 0;
     }
 
@@ -317,7 +365,32 @@ int main(int argc, char** argv) {
       sets.push_back({images, a["out"]});
     }
     if (sets.empty()) throw std::runtime_error("give --images c0 c1 c2 c3 --out PREFIX, or --list FILE");
-    if (!a.count("engine")) throw std::runtime_error("--engine is required");
+    // the engine: the file given, or what the node would load from --models
+    const std::string fast = get("fast", "auto");
+    if (fast != "auto" && fast != "true" && fast != "false") throw std::runtime_error("--fast must be auto, true or false");
+    bool use_fast = false, f9 = false;             // f9: with --cloud node, the cloud rule that belongs to it
+    if (!a.count("engine")) {
+      if (!a.count("models")) throw std::runtime_error("--engine FILE or --models DIR is required");
+      if (!a.count("mode")) a["mode"] = "refine";
+      const std::string net = get("network", "f8"), mode = a["mode"];
+      if (!F7Pipeline::KnownNetwork(net)) throw std::runtime_error("--network must be f9, f8 or f7");
+      f9 = net == "f9";
+      double col = std::stod(get("columns", "0"));
+      if (col == 0) col = net != "f7" && mode != "refine4" ? 2 : 1;
+      if (!a.count("hx")) a["columns"] = std::to_string(col);
+      const std::string ff = fast == "false" ? "" : F7Pipeline::FastEngineFile(mode, net, col, flags.count("second-look") > 0);
+      if (f9 && fast != "false" && ff.empty())
+        throw std::runtime_error("network f9 exists for columns 2 and the modes f7 and refine only (--fast false: the engine of f8 in its place)");
+      if (fast == "true" && ff.empty()) throw std::runtime_error("--fast true: only network f9 has a fast engine");
+      if (flags.count("second-look") && ff.empty()) throw std::runtime_error("--second-look needs network f9 on the fast engine");
+      std::string f = F7Pipeline::EngineFileForMode(mode, net);
+      if (col != 1) f.insert(f.size() - 5, col == 1.5 ? "_c15" : "_c20");
+      use_fast = !ff.empty();
+      a["engine"] = a["models"] + "/" + (use_fast ? ff : f);
+    } else {
+      if (flags.count("second-look")) throw std::runtime_error("--second-look goes with --models; a file given as --engine says itself how many pairs it takes");
+      f9 = use_fast = fast == "true" || (fast == "auto" && F7Pipeline::IsFastEngineFile(a["engine"]));
+    }
 
     PiecePreprocessor pre(rig, keep);
     if (a.count("prep-profile")) {
@@ -364,27 +437,113 @@ int main(int argc, char** argv) {
       po.grid_w = po.hx == 1.5 ? 384 : po.hx == 2.0 ? 512 : 0;
     }
     Refine4Options(a, flags, &po);
+    if (use_fast) {
+      F7Pipeline::SetFast(&po, a["engine"]);
+      po.engine_ops_file = get("engine-ops", "");
+      if (cpu_pieces) throw std::runtime_error("the fast engine reads the camera images on the GPU: not with --cpu-pieces");
+    }
     F7Pipeline pipe(po, rig);
     if (!cpu_pieces) pipe.EnableGpuPieces(rig, keep);
     std::printf("%s\n", pipe.Describe().c_str());
+    if (flags.count("self-test")) {
+      std::string report;
+      const double ta = Now();
+      const std::string wrong = pipe.SelfTest(&report);
+      if (!wrong.empty()) throw std::runtime_error(wrong);
+      std::printf("self-test passed (%s), %.0f ms\n", report.c_str(), Now() - ta);
+    }
     CloudBuilder cloud(rig);
     CloudOptions cl;
-    cl.trust_min = std::stof(get("trust-min", "0.9"));
+    const std::string form = get("cloud", "trusted");
+    if (form != "node" && form != "trusted") throw std::runtime_error("--cloud must be node or trusted, not " + form);
+    auto part = [&](const char* name, const char* trusted, const char* node) { return get(name, form == "node" ? node : trusted); };
+    cl.trust_min = std::stof(part("trust-min", "0.9", "0.7"));
     cl.stride = std::stoi(get("stride", "1"));
     cl.range_max = std::stof(get("range-max", "40"));
     cl.safe_fill_continue = get("safe-rule", "continue") != "max";   // continue (default) | max
-    cl.safe_fill_radius = std::stoi(get("safe-fill", "0"));   // round 36: untrusted pixels -> points at the nearest trusted range within this many window pixels
+    cl.safe_fill_radius = std::stoi(part("safe-fill", "0", "8"));   // round 36: untrusted pixels -> points at the nearest trusted range within this many window pixels
+    const std::string own_rule = part("own-rule", "0", f9 ? "1" : "0");
+    if (own_rule != "0" && own_rule != "1" && own_rule != "true" && own_rule != "false") throw std::runtime_error("--own-rule must be 0 or 1");
+    cl.own_rule = own_rule == "1" || own_rule == "true";       // own reading or safe value by what lies around the pixel (own_or_fill.hpp)
+    cl.rule.near_range = std::stof(get("safe-near", "4"));    // 0: an uncertain near reading gives no point
+    cl.rule.near_trust = std::stof(get("safe-near-trust", "0.10"));
+    cl.rule.near_trust_filled = std::stof(get("safe-near-trust-filled", "0.10"));
+    cl.sparse_cell = std::stof(part("safe-sparse", "0", "0.1"));
+    if (cl.sparse_cell > 0.f) cl.sparse_cell = std::max(0.05f, cl.sparse_cell);      // at most one of the uncertain points per cell of this size [m] (0 = all; the node's default: 0.1)
+    cl.sparse_trust = std::stof(part("safe-sparse-trust", "1", "0.4"));
+    cl.stop_factor = std::stof(part("safe-stop-factor", "1", "0.8"));  // thinned uncertain readings stand at this share of the distance read (the node's default: 0.8)
+    cl.front_stops = part("safe-front-stops", "false", "true") == "true";   // a thinned point where the nearest continuation lies in front of the pixel's point (the node's default: true)
+    cl.front_gap = std::stof(get("safe-front-gap", "0.1"));   // [m] where it lies at least this much nearer
+    cl.rule.guard_gap = std::stof(get("safe-guard-gap", "0.1"));   // [m] the same in front of an own reading below trust_min
+    cl.sparse_edge = get("safe-sparse-edge", "true") == "true";
+    cl.sparse_weak = get("safe-sparse-weak", "false") == "true";
+    cl.sparse_fill = get("safe-sparse-fill", "false") == "true";
+    CoveredCamera cover;
+    const double covered_voxel = std::stod(part("covered-voxel", "0", f9 ? "0.2" : "0"));
+    if (covered_voxel > 0) {
+      std::array<const uint8_t*, 4> mask;
+      std::vector<ViewCone> views;
+      for (int k = 0; k < 4; ++k) {
+        mask[k] = keep[k].empty() ? nullptr : keep[k].data;
+        ViewCone c;
+        c.index = k; c.azimuth = rig.cam[k].azimuth; c.tilt_deg = 8; c.hfov_deg = 110; c.vfov_deg = 100;
+        std::copy(std::begin(rig.cam[k].C), std::end(rig.cam[k].C), c.centre);
+        views.push_back(c);
+      }
+      if (a.count("covered-cones")) views = MeasuredView(rig, mask, std::stoi(a["covered-cones"]));
+      cover.Init(rig, views, mask, covered_voxel);
+    }
     const auto dumps = Split(get("dump", ""), ',');
     uint8_t* pieces = cpu_pieces ? pipe.AllocPieces() : nullptr;
     uint8_t* imgbuf = cpu_pieces ? nullptr : pipe.AllocImages();
-    const size_t ib = cpu_pieces ? 0 : static_cast<size_t>(pipe.image_height()) * pipe.image_width() * 3;
+    const size_t ib = cpu_pieces ? 0 : static_cast<size_t>(pipe.image_height()) * pipe.image_width() * pipe.image_channels();
     const size_t pb = PiecePreprocessor::PieceBytes();
     const int iters = std::stoi(get("iters", "0"));
     Stats s_dec, s_pre, s_gpu, s_cloud, s_up, s_pcs, s_rect, s_eng, s_head, s_side, s_refine, s_warp, s_merge, s_down;
 
     std::array<cv::Mat, 4> img;
     std::array<std::vector<uint8_t>, 4> jpeg;
-    std::vector<float> xyz;
+    std::array<FastJpeg, 4> decoder;
+    std::atomic<int> own{0}, opencv{0};             // images decoded by the one and the other
+    const bool fast_decode = flags.count("fast-decode") > 0;
+    if (fast_decode) {
+      if (cpu_pieces || pipe.image_channels() != 4) throw std::runtime_error("--fast-decode needs the fast engine");
+      std::vector<std::vector<uint8_t>> parts;
+      for (int k = 0; k < 4; ++k) {
+        parts.push_back(pipe.ReadBlocks(k));
+        decoder[k].Only(pipe.image_width(), pipe.image_height(), parts[k]);
+      }
+      std::string why = pipe.CheckReadBlocks(imgbuf);
+      if (why.empty()) why = CheckFastJpeg(pipe.image_width(), pipe.image_height(), parts);
+      if (!why.empty()) throw std::runtime_error("--fast-decode: " + why);
+      cover.Only(pipe.image_width(), parts);
+    }
+    std::unique_ptr<CalibrationWatch> watch;
+    std::ofstream watch_out;
+    std::vector<CalibrationWatch::Match> watch_all;
+    int watch_judged = 0, watch_alarms = 0, watch_first[3] = {-1, -1, -1};     // (first set from which on the file counts as fitting / not fitting)
+    double watch_ms = 0;
+    if (a.count("calibration-watch") || a.count("write-row-map")) {
+      if (cpu_pieces) throw std::runtime_error("the calibration alarm reads the camera images of the GPU preprocessing: not with --cpu-pieces");
+      watch = std::make_unique<CalibrationWatch>(rig, keep, CalibrationWatch::Options());
+      if (a.count("row-map")) {
+        RowMap m;
+        std::string wrong = m.Load(a["row-map"]);
+        if (wrong.empty()) wrong = watch->UseMap(m);
+        if (!wrong.empty()) throw std::runtime_error("--row-map: " + wrong);
+      }
+      if (a.count("calibration-watch")) {
+        watch_out.open(a["calibration-watch"]);
+        if (!watch_out) throw std::runtime_error("cannot write " + a["calibration-watch"]);
+        watch_out << "# set matches picture_sets judged alarm row_shift_deg row_shift_against_map_deg median_row_difference_deg places_seen_by_three_cameras distance_shift_deg "
+                     "camera turn_deg share next_share counts(0 nothing yet, 1 fits, 2 does not fit) "
+                     "matches_that_agree_cam01 cam12 cam23 cam30(0: this pair could not be compared, so 1 is no good sign)\n";
+      }
+    }
+    Workers workers(fast_decode ? 4 : 0);
+    std::vector<float> xyz, xyz0;
+    std::vector<uint8_t> out0;                      // the first run of the repeated set: q, trust, state
+    size_t not_repeated = 0;
     for (size_t si = 0; si < sets.size(); ++si) {
       const Set& S = sets[si];
       for (int k = 0; k < 4; ++k) {
@@ -401,13 +560,15 @@ int main(int argc, char** argv) {
             const double ta = Now();
             if (cpu_pieces) {
               img[k] = cv::imdecode(jpeg[k], cv::IMREAD_COLOR);
-            } else {  // decode straight into the page-locked upload buffer
-              img[k] = cv::Mat(pipe.image_height(), pipe.image_width(), CV_8UC3, imgbuf + k * ib);
-              cv::Mat dst = img[k];
-              cv::imdecode(jpeg[k], cv::IMREAD_COLOR, &dst);
-              if (dst.data != img[k].data) throw std::runtime_error(S.img[k] + ": image size differs from the calibration");
+              if (img[k].empty()) throw std::runtime_error("cannot decode " + S.img[k]);
+            } else if (fast_decode && decoder[k].Decode(jpeg[k].data(), jpeg[k].size(), pipe.image_width(), pipe.image_height(), imgbuf + k * ib, static_cast<size_t>(4) * pipe.image_width(),
+                                                         [&](std::function<void()> f) { workers.Run(std::move(f)); })) {
+              ++own;
+            } else {  // decode into the page-locked image buffer
+              ++opencv;
+              const std::string wrong = DecodeImage(jpeg[k].data(), jpeg[k].size(), pipe.image_width(), pipe.image_height(), pipe.image_channels(), &img[k], imgbuf + k * ib);
+              if (!wrong.empty()) throw std::runtime_error(S.img[k] + ": " + wrong);
             }
-            if (img[k].empty()) throw std::runtime_error("cannot decode " + S.img[k]);
             const double tb = Now();
             if (cpu_pieces) pre.Run(k, img[k], PiecePreprocessor::Encoding::kBgr, pieces + k * pb);
             return tb - ta;
@@ -417,18 +578,44 @@ int main(int argc, char** argv) {
         for (auto& f : fut) dec = std::max(dec, f.get());
         const double t1 = Now();
         F7Timing tm;
-        const F7Pipeline::Output o = cpu_pieces ? pipe.Run(pieces, &tm) : pipe.RunImages(imgbuf, true, &tm);
+        const F7Pipeline::Output all = cpu_pieces ? pipe.Run(pieces, &tm) : pipe.RunImages(imgbuf, true, &tm);
+        const double tk = Now();
+        const unsigned black = covered_voxel > 0 && !cpu_pieces ? cover.Black(imgbuf, pipe.image_width(), pipe.image_height(), pipe.image_channels()) : 0;
+        const double look_ms = Now() - tk;
+        std::array<float, 4> share{};
+        const double tw = Now();
+        const unsigned weak = covered_voxel > 0 ? cover.Weak(all.state, all.trust, black, &share) : 0;
+        const double weak_ms = Now() - tw;
+        const F7Pipeline::Output o{all.q, cover.State(all.q, all.state, all.trust, black, weak), all.trust};
         const double t2 = Now();
         xyz.clear();
         size_t n = 0;
         cloud.PrepareSafe(o, cl);   // safe cloud: the four windows in four threads (no-op when it is off)
         for (int k = 0; k < 4; ++k) n += cloud.Append(k, o, cl, &xyz);
+        if (black || weak) {
+          xyz.resize(3 * (n + cover.most()));
+          n += cover.Points(black, weak, xyz.data() + 3 * n, cover.most());
+          xyz.resize(3 * n);
+        }
         const double t3 = Now();
         if (it > 0) {
           s_dec.Add(dec); s_pre.Add(t1 - t0); s_gpu.Add(t2 - t1); s_cloud.Add(t3 - t2);
           s_up.Add(tm.upload_ms); s_pcs.Add(tm.pieces_ms); s_rect.Add(tm.rectify_ms); s_eng.Add(tm.engine_ms); s_head.Add(tm.head_ms); s_side.Add(tm.side_ms); s_refine.Add(tm.refine_ms); s_warp.Add(tm.warp_ms);
           s_merge.Add(tm.merge_ms); s_down.Add(tm.download_ms);
+          const size_t nb = F7Pipeline::kWinPixels;
+          if (std::memcmp(out0.data(), o.q, nb * 4) != 0 || std::memcmp(out0.data() + nb * 4, o.trust, nb * 4) != 0 || std::memcmp(out0.data() + nb * 8, o.state, nb) != 0 || xyz != xyz0)
+            ++not_repeated;
           continue;
+        }
+        if (covered_voxel > 0 && !cpu_pieces) {
+          std::printf("%s: contrast", S.out.c_str());
+          for (int k = 0; k < 4; ++k) std::printf(" %d", cover.Contrast(imgbuf + k * ib, k, pipe.image_width(), pipe.image_channels()));
+          std::printf(" of 255, pictures that show nothing: %s (%.3f ms)\n", black ? std::to_string(black).c_str() : "none", look_ms);
+        }
+        if (covered_voxel > 0) {
+          std::printf("%s: trusted share of the pairs", S.out.c_str());
+          for (int p = 0; p < 4; ++p) std::printf(" cam%d+%d %.2f %%", p, cover.second(p), 100.0 * share[p]);
+          std::printf(", weak pairs: %u (bits; %.3f ms)\n", weak, weak_ms);
         }
         const size_t nw = F7Pipeline::kWinPixels;
         size_t covered = 0, filled = 0, trusted = 0;
@@ -436,6 +623,14 @@ int main(int argc, char** argv) {
           covered += o.state[i] == 1;
           filled += o.state[i] == 2;
           trusted += o.state[i] == 1 && o.trust[i] >= cl.trust_min;
+        }
+        if (const double bad = F7Pipeline::BrokenShare(all, tm)) std::printf("WARNING: %s: the network's numbers are not finite at %.2f %% of the picture\n", S.out.c_str(), 100 * bad);
+        if (reps > 1) {
+          out0.resize(nw * 9);
+          std::memcpy(out0.data(), o.q, nw * 4);
+          std::memcpy(out0.data() + nw * 4, o.trust, nw * 4);
+          std::memcpy(out0.data() + nw * 8, o.state, nw);
+          xyz0 = xyz;
         }
         WriteBin(S.out + "_q.bin", o.q, nw * 4);
         WriteBin(S.out + "_state.bin", o.state, nw);
@@ -446,16 +641,46 @@ int main(int argc, char** argv) {
           if (!pipe.Debug(d, &b)) throw std::runtime_error("unknown --dump name " + d);
           WriteBin(S.out + "_" + d + ".bin", b.data(), b.size());
         }
+        if (watch) {
+          const double t = ThreadCpuMs();
+          const int found = watch->Look(imgbuf, pipe.image_channels(), o.q, o.state, o.trust, static_cast<double>(si));
+          const CalibrationWatch::Verdict v = watch->Judge();
+          const int counts = static_cast<int>(watch->Settle(v, static_cast<double>(si)));
+          if (watch_first[counts] < 0) watch_first[counts] = static_cast<int>(si);
+          watch_ms += ThreadCpuMs() - t;
+          if (a.count("write-row-map")) watch_all.insert(watch_all.end(), watch->matches().end() - found, watch->matches().end());
+          watch_judged += v.judged;
+          watch_alarms += v.alarm;
+          char s[260];
+          std::snprintf(s, sizeof s, "%zu %d %d %d %d %.5f %.5f %.5f %d %.5f %d %.4f %.3f %.3f %d %d %d %d %d\n", si, v.matches, v.sets, v.judged, v.alarm, v.plain.shift_deg, v.with_map ? v.map.shift_deg : -1.0,
+                        v.plain.rows_deg, v.shared, v.with_shared ? v.both.shift_deg : -1.0, v.fit().camera, v.fit().turn_deg, v.fit().share, v.fit().next, counts, v.plain.agree[0],
+                        v.plain.agree[1], v.plain.agree[2], v.plain.agree[3]);
+          if (watch_out.is_open()) watch_out << s;
+        }
         std::printf("%s: measured %.1f %%, filled %.1f %%, trust >= %.2f on %.1f %% of the window pixels; %zu points; prep %.1f ms, gpu %.1f ms\n",
                     S.out.c_str(), 100.0 * covered / nw, 100.0 * filled / nw, cl.trust_min, 100.0 * trusted / nw, n, t1 - t0, t2 - t1);
+        if (tm.look_pair >= 0) std::printf("  second look: pair %d, rows %d - %d\n", tm.look_pair, tm.look_row, tm.look_row + 223);
       }
     }
+    if (watch) {
+      auto from = [](int set) { return set < 0 ? std::string("never") : "from set " + std::to_string(set) + " on"; };
+      std::printf("calibration alarm: on in %d of %d verdicts (%zu sets); warning (several seconds of verdicts agree): %s, 'fits': %s; %.2f ms of one core per set\n", watch_alarms, watch_judged, sets.size(),
+                  from(watch_first[2]).c_str(), from(watch_first[1]).c_str(), watch_ms / sets.size());
+    }
+    if (a.count("write-row-map")) {
+      if (watch_alarms > 0) throw std::runtime_error("no row map is written: the calibration does not fit these images");
+      const std::string wrong = watch->MakeMap(watch_all).Save(a["write-row-map"], a["calib"]);
+      if (!wrong.empty()) throw std::runtime_error(wrong);
+      std::printf("row map of %zu matches written to %s\n", watch_all.size(), a["write-row-map"].c_str());
+    }
+    if (fast_decode) std::printf("images decoded by the package's own decoder: %d, by OpenCV: %d\n", own.load(), opencv.load());
     if (iters > 0) {
       std::printf("timing over %d repetitions of the last set:\n", iters);
       std::printf("  %s: %s   [JPEG decode alone, slowest camera: %s]\n", cpu_pieces ? "decode + pieces (4 threads)" : "decode (4 threads)        ",
                   s_pre.Str().c_str(), s_dec.Str().c_str());
       std::printf("  GPU (upload .. download):    %s\n", s_gpu.Str().c_str());
       std::printf("  point cloud (CPU):           %s\n", s_cloud.Str().c_str());
+      std::printf("  output different from the first run in %zu of %d repetitions\n", not_repeated, iters);
       if (stage) {
         std::printf("  stages: upload %s\n          pieces %s\n          rectify %s\n          engine %s\n          head %s\n          side %s\n"
                     "          refine %s\n          warp %s\n          merge %s\n          download %s\n",

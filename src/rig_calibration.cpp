@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <stdexcept>
 
@@ -107,7 +108,7 @@ bool ReadLensTerms(const std::string& path, std::vector<std::array<double, 3>>* 
   while (std::getline(f, line)) {
     const auto k = line.find("OV_NONRADIAL=");
     if (k != std::string::npos) {
-      value = line.substr(k + 13);  // the last such line wins, as for a sourcing shell
+      if (line.find('#') > k) value = line.substr(k + 13);  // the last such line wins, as for a sourcing shell; one that is commented out does not count
       keyed = true;
     }
     all += line + "\n";
@@ -170,6 +171,10 @@ RigCalib LoadRigCalibration(const std::string& yaml_path, const CalibOptions& op
     for (int i = 0; i < 4; ++i) c.k[i] = di[i];
     const auto res = n["resolution"].as<std::vector<int>>();
     c.width = res.at(0); c.height = res.at(1);
+    // a calibration with such numbers would give points at wrong places, or half of the points, without a message
+    if (!(c.fx > 0 && c.fy > 0) || !std::isfinite(c.fx + c.fy + c.cx + c.cy)) throw std::runtime_error(yaml_path + ": " + name + ": intrinsics [fx, fy, cx, cy] must be finite, the focal lengths positive");
+    if (!std::isfinite(di[0] + di[1] + di[2] + di[3])) throw std::runtime_error(yaml_path + ": " + name + ": distortion_coeffs must be finite");
+    if (c.width <= 0 || c.height <= 0) throw std::runtime_error(yaml_path + ": " + name + ": resolution must be positive");
     Rigid calib_from_cam;
     if (n["T_imu_cam"]) {
       calib_from_cam = FromYaml(n["T_imu_cam"], name + ".T_imu_cam");
@@ -188,19 +193,42 @@ RigCalib LoadRigCalibration(const std::string& yaml_path, const CalibOptions& op
     for (int i = 0; i < 3; ++i) {
       for (int j = 0; j < 3; ++j) c.R[i][j] = T.R[i][j];
       c.C[i] = T.t[i];
+      if (!std::isfinite(T.R[i][0] + T.R[i][1] + T.R[i][2] + T.t[i])) throw std::runtime_error(yaml_path + ": " + name + ": the pose must be finite");
     }
     c.azimuth = std::atan2(c.R[1][2], c.R[0][2]);
     c.theta_limit = LensLimit(c, opt.theta_max[k], opt.fov_limit_deg * f7::kPi / 180.0);
+  }
+  for (int k = 0; k < 4; ++k) {                                                // the distances come from these positions: missing poses or millimetres would give any distance
+    const double *p = rig.cam[k].C, *q = rig.cam[(k + 1) % 4].C, apart = std::hypot(p[0] - q[0], std::hypot(p[1] - q[1], p[2] - q[2]));
+    if (apart >= 0.01 && apart <= 5) continue;
+    std::ostringstream why;
+    why << yaml_path << ": cam" << k << " and cam" << (k + 1) % 4 << " stand " << apart << " m apart: the poses of the cameras are missing or not in metres";
+    throw std::runtime_error(why.str());
   }
   if (!opt.lens_terms_file.empty()) {
     std::vector<std::array<double, 3>> q;
     if (ReadLensTerms(opt.lens_terms_file, &q)) {
       for (int k = 0; k < 4; ++k) {
         rig.cam[k].p1 = q[k][0]; rig.cam[k].p2 = q[k][1]; rig.cam[k].s = q[k][2];
+        if (!std::isfinite(q[k][0] + q[k][1] + q[k][2])) throw std::runtime_error("lens terms file " + opt.lens_terms_file + ": the numbers must be finite");
       }
     }
   }
   return rig;
+}
+
+std::string LensTermsBeside(const std::string& calibration_file) {
+  const size_t slash = calibration_file.rfind('/');
+  for (const char* name : {"flight_stiffness.env", "lens_terms.env"}) {
+    const std::string file = (slash == std::string::npos ? "" : calibration_file.substr(0, slash + 1)) + name;
+    std::ifstream f(file);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (text.empty() || (name[0] == 'f' && text.find("OV_NONRADIAL=") == std::string::npos)) continue;      // (the VIO's settings, without lens terms)
+    std::vector<std::array<double, 3>> q;
+    if (ReadLensTerms(file, &q)) return file;
+    if (name[0] == 'f') return "";      // empty = this calibration has none (the self-calibration writes it so): a lens_terms.env beside it belongs to an older one
+  }
+  return "";
 }
 
 void ProjectFisheye(const CameraCalib& c, const double P[3], double* u, double* v, double* theta) {

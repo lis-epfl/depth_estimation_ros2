@@ -202,6 +202,11 @@ int frf_run_part(void* h, int part, const void* lr, const void* vl, const void* 
 // a block ry x 1 file, z [runs, H / ry, W, 24], flags [runs, H, W].
 size_t frf_copy_buffer(void* h, int which, void* dst, void* stream);
 
+// Round 37: with frf_set_nocopy(h, 1) frf_run leaves its result in frf_output(h) (float32 [runs, H, W]) instead of copying it back into disp
+// (needs the smoothing on). Call at setup.
+int frf_set_nocopy(void* h, int on);
+void* frf_output(void* h);
+
 #ifdef __cplusplus
 }
 #endif

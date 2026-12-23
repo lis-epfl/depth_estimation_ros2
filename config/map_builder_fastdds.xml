@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- For the MAP BUILDER only: start it with the environment variable FASTRTPS_DEFAULT_PROFILES_FILE=<this file>. When it ends, the programs that send to it on the same computer go on
+     sending to it for 3 seconds instead of 20. In that time a fault of Fast DDS (its issue 6569) can make them stand still, 2 seconds at a time (map_builder.md, "First: two faults of its own").
+     Nothing else changes. -->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <participant profile_name="default_participant" is_default_profile="true">
+    <rtps>
+      <builtin>
+        <discovery_config>
+          <leaseDuration><sec>3</sec></leaseDuration>
+          <leaseAnnouncement><sec>1</sec></leaseAnnouncement>
+        </discovery_config>
+      </builtin>
+    </rtps>
+  </participant>
+</profiles>

@@ -1,0 +1,130 @@
+--- a/mapping_util/src/map_builder.cpp
++++ b/mapping_util/src/map_builder.cpp
+@@ -32,7 +32,8 @@
+               h_max *
+               std::pow(1.0 - std::sqrt(ni * ni + nj * nj + nk * nk) / (rn + 1),
+                        pow_val);
+-          if (h > 1e-3) {
++          // Entries that are 0 as int8 never change a voxel (170 of 250 for 0.6 m).
++          if (static_cast<int8_t>(h) > 0) {
+             mask.push_back(std::make_pair(Eigen::Vector3i(ni, nj, nk),
+                                           static_cast<int8_t>(h)));
+           }
+@@ -161,7 +162,10 @@
+     }
+ 
+     pointcloud_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
+-        pointcloud_topic_, 10,
++        // 1 = always the newest cloud. With 10, clouds pile up as soon as one
++        // takes longer than their distance in time (40 ms at 25 Hz): the map is
++        // then 0.4 s old all the time.
++        pointcloud_topic_, 1,
+         std::bind(&MapBuilder::PointCloudCallback, this,
+                   std::placeholders::_1));
+ 
+@@ -270,10 +274,13 @@
+   geometry_msgs::msg::TransformStamped tf_sensor_to_world;
+   geometry_msgs::msg::TransformStamped tf_agent_to_world;
+   try {
++    // Wait for a pose that arrives after the cloud; without waiting the cloud
++    // is lost.
++    const auto wait = rclcpp::Duration::from_seconds(0.1);
+     tf_sensor_to_world = tf_buffer_->lookupTransform(
+-        world_frame_, msg->header.frame_id, msg->header.stamp);
++        world_frame_, msg->header.frame_id, msg->header.stamp, wait);
+     tf_agent_to_world = tf_buffer_->lookupTransform(world_frame_, agent_frame_,
+-                                                    msg->header.stamp);
++                                                    msg->header.stamp, wait);
+   } catch (tf2::TransformException &ex) {
+     RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                           "TF Error: %s", ex.what());
+@@ -325,6 +332,8 @@
+               r22 = sensor_to_world_mat(2, 2), tz = sensor_to_world_mat(2, 3);
+ 
+   const size_t num_points = msg->width * msg->height;
++  if (num_points == 0)
++    return; // no measurement: without this the whole view would become free
+   const uint32_t point_step = msg->point_step;
+   const uint8_t *src_bytes = msg->data.data();
+ 
+@@ -379,12 +388,18 @@
+   std::vector<DroneFilter> drone_filters;
+   const float s = static_cast<float>(filter_radius_);
+ 
++  // One waiting time of 15 ms for all other drones together (slightly delayed
++  // TFs): a drone of the list that is switched off costs it once, not each.
++  const auto wait_until =
++      std::chrono::steady_clock::now() + std::chrono::milliseconds(15);
+   for (const auto &frame : swarm_frames_) {
+     try {
+-      // Increase timeout to 15ms for swarm TFs which can be slightly delayed
+-      auto t =
+-          tf_buffer_->lookupTransform(world_frame_, frame, msg->header.stamp,
+-                                      rclcpp::Duration::from_seconds(0.015));
++      const double left = std::chrono::duration<double>(
++                              wait_until - std::chrono::steady_clock::now())
++                              .count();
++      auto t = tf_buffer_->lookupTransform(
++          world_frame_, frame, msg->header.stamp,
++          rclcpp::Duration::from_seconds(std::max(0.0, left)));
+       Eigen::Vector3d d_world(t.transform.translation.x,
+                               t.transform.translation.y,
+                               t.transform.translation.z);
+@@ -419,8 +434,9 @@
+         }
+       }
+     } catch (tf2::TransformException &ex) {
+-      RCLCPP_ERROR(this->get_logger(), "TF failure for drone %s: %s",
+-                   frame.c_str(), ex.what());
++      RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
++                            "TF failure for drone %s: %s", frame.c_str(),
++                            ex.what());
+       continue;
+     }
+   }
+@@ -865,6 +881,9 @@
+   // Cast rays to border voxels - this marks cleared voxels as 0 in
+   // vg_raycast_logic
+   ::std::vector<int> k_vec = {0, dim(2) - 1};
++  // Rays in parallel: a ray only stops at cells that are 100 and only writes 0
++  // into other cells, so the order of the rays does not matter.
++#pragma omp parallel for schedule(dynamic, 1)
+   for (int i = 0; i < dim(0); i++) {
+     for (int j = 0; j < dim(1); j++) {
+       for (int k : k_vec) {
+@@ -874,6 +893,7 @@
+     }
+   }
+   ::std::vector<int> j_vec = {0, dim(1) - 1};
++#pragma omp parallel for schedule(dynamic, 1)
+   for (int i = 0; i < dim(0); i++) {
+     for (int k = 0; k < dim(2); k++) {
+       for (int j : j_vec) {
+@@ -883,6 +903,7 @@
+     }
+   }
+   ::std::vector<int> i_vec = {0, dim(0) - 1};
++#pragma omp parallel for schedule(dynamic, 1)
+   for (int j = 0; j < dim(1); j++) {
+     for (int k = 0; k < dim(2); k++) {
+       for (int i : i_vec) {
+@@ -1091,6 +1112,18 @@
+       for (int k = cube_size; k < dim[2] - cube_size; k++) {
+         ::Eigen::Vector3i pt(i, j, k);
+         if (vg.IsUnknown(pt)) {
++          // Inside a block of unknown voxels there is nothing to do: the cubes
++          // of the six neighbours cover the same voxels.
++          if (i > cube_size && i < dim[0] - cube_size - 1 && j > cube_size &&
++              j < dim[1] - cube_size - 1 && k > cube_size &&
++              k < dim[2] - cube_size - 1 &&
++              vg.IsUnknown(::Eigen::Vector3i(i - 1, j, k)) &&
++              vg.IsUnknown(::Eigen::Vector3i(i + 1, j, k)) &&
++              vg.IsUnknown(::Eigen::Vector3i(i, j - 1, k)) &&
++              vg.IsUnknown(::Eigen::Vector3i(i, j + 1, k)) &&
++              vg.IsUnknown(::Eigen::Vector3i(i, j, k - 1)) &&
++              vg.IsUnknown(::Eigen::Vector3i(i, j, k + 1)))
++            continue;
+           for (int i_new = -cube_size; i_new <= cube_size; i_new++) {
+             for (int j_new = -cube_size; j_new <= cube_size; j_new++) {
+               for (int k_new = -cube_size; k_new <= cube_size; k_new++) {
+Only in b/mapping_util/src: map_builder.cpp.orig

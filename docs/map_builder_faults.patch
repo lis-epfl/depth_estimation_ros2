@@ -1,0 +1,56 @@
+--- a/mapping_util/src/map_builder.cpp
++++ b/mapping_util/src/map_builder.cpp
+@@ -150,9 +150,20 @@ MapBuilder::MapBuilder() : ::rclcpp::Node("map_builder") {
+         std::make_shared<depth_estimation_ros2::srv::GetCameraInfo::Request>();
+     auto result = camera_info_client_->async_send_request(request);
+ 
+-    if (rclcpp::spin_until_future_complete(this->get_node_base_interface(),
+-                                           result) ==
+-        rclcpp::FutureReturnCode::SUCCESS) {
++    // A question can get lost while the two programs are still finding each
++    // other. Without a time limit the map builder would wait for ever.
++    auto answer = rclcpp::spin_until_future_complete(
++        this->get_node_base_interface(), result, std::chrono::seconds(3));
++    while (rclcpp::ok() && answer == rclcpp::FutureReturnCode::TIMEOUT) {
++      RCLCPP_WARN(this->get_logger(),
++                  "No answer from the depth node, asking again.");
++      camera_info_client_->remove_pending_request(result);
++      result = camera_info_client_->async_send_request(request);
++      answer = rclcpp::spin_until_future_complete(
++          this->get_node_base_interface(), result, std::chrono::seconds(3));
++    }
++
++    if (answer == rclcpp::FutureReturnCode::SUCCESS) {
+       cameras_ = result.get()->cameras;
+       RCLCPP_INFO(this->get_logger(), "Successfully received camera info.");
+     } else {
+@@ -205,6 +216,9 @@ void MapBuilder::DeclareRosParameters() {
+   declare_parameter("filter_radius", 0.45);
+   declare_parameter("drone_depth_min", 0.4);
+   declare_parameter("drone_depth_max", 1.2);
++  // The depth node looks for this name before it sends a cloud for every image
++  // set: the fault cured below (points on the border) comes with the clouds.
++  declare_parameter("border_fault_cured", true);
+ }
+ 
+ void MapBuilder::InitializeRosParameters() {
+@@ -435,7 +449,7 @@ void MapBuilder::PointCloudCallback(
+ 
+   std::vector<int8_t> &accum_data = vg_accum.GetData();
+   std::vector<int8_t> &drone_data = vg_drone.GetData();
+-  const int dx = dim_curr[0], dy = dim_curr[1];
++  const int dx = dim_curr[0], dy = dim_curr[1], dz = dim_curr[2];
+   const size_t dxy = static_cast<size_t>(dx) * dy;
+ 
+   std::atomic<int> points_filtered{0};
+@@ -453,6 +467,10 @@ void MapBuilder::PointCloudCallback(
+     const int i = static_cast<int>((px - ox) * inv_vs),
+               j = static_cast<int>((py - oy) * inv_vs),
+               k = static_cast<int>((pz - oz) * inv_vs);
++    // A point just below the upper border can be rounded up to it: without this
++    // line it is counted behind the end of the array, which can end the program.
++    if (i >= dx || j >= dy || k >= dz)
++      continue;
+     const size_t idx = i + j * dx + k * dxy;
+ 
+     if (accum_data[idx] < 127) {

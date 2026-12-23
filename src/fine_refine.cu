@@ -150,7 +150,7 @@
 #include "depth_estimation_ros2/fine_refine.h"
 
 // dw 3x3 head: 1 = depthwise conv and h1 folded into one 3x3 conv on the tensor cores (default; fewer instructions, more tensor work:
-// meant for sm_87's A100-class tensor cores), 0 = depthwise conv on the CUDA cores (fewer tensor FMAs). Both verified (README).
+// meant for sm_87's A100-class tensor cores), 0 = depthwise conv on the CUDA cores (fewer tensor FMAs). Both verified.
 #ifndef FRF_DW3_FOLD
 #define FRF_DW3_FOLD 1
 #endif
@@ -224,8 +224,19 @@ constexpr int kZp = 24;        // z record: 8 cues + K cosines (K <= 16), zero p
 constexpr int kKmax = 16;
 constexpr int kJmax = 6;
 constexpr int kFS = 24;        // shared-memory feature record stride (halves): 3 x 16 B, odd number of 16 B chunks (conflict-free)
-constexpr int kTA = 288;       // threads of the feature kernel (9 warps)
-constexpr int kW = 288;        // grid columns and rows: the feature kernel is compiled for the F7 grid (index arithmetic in constants)
+// Round 37 (src/fine_refine256.cu): the same source compiled a second time for the CENTRE 256 columns of the grid (the window
+// of the network at twice the column rate; outside it every pixel is invalid) and, with FRF_GREY_DIRECT, with `lr` = the grey fine pair
+// itself, fp16 [2 * runs, H, W, 4] (SpaceToDepth(2) of the grey native image: ds_sample's out_grey) instead of the engine's colour input.
+#ifndef FRF_GRID_W
+#define FRF_GRID_W 288
+#endif
+#ifndef FRF_GREY_DIRECT
+#define FRF_GREY_DIRECT 0
+#endif
+constexpr int kTA = FRF_GRID_W;  // threads of the feature kernel (9 warps; 8 for the 256-column form)
+constexpr int kW = FRF_GRID_W;   // grid columns and rows: the feature kernel is compiled for the F7 grid (index arithmetic in constants)
+constexpr int kWX0 = (288 - kW) / 2;   // first column of this form in the 288-column grid (the partner-column cue is that grid's)
+static_assert(kW == 288 || kW == 256, "grid width");
 constexpr int kH = 224;
 constexpr int kTB = 256;       // threads of the head kernel (8 warps)
 constexpr int kTY = 8, kTX = 32;   // head tile
@@ -541,9 +552,9 @@ template <> struct FeatLat<1> {
     d = has ? sD[x] : 0.f;
     fin = isfinite(d);
     d0 = fin ? d : 0.f;
-    xm = __fsub_rn(static_cast<float>(x), d0);
+    xm = __fsub_rn(static_cast<float>(x + kWX0), d0);                       // (positions in the 288-column grid's numbers: same bits)
     basef = floorf(__fsub_rn(xm, p.span));
-    base = static_cast<int>(fmaxf(fminf(basef, 1e6f), -1e6f));
+    base = static_cast<int>(fmaxf(fminf(basef, 1e6f), -1e6f)) - kWX0;
 #pragma unroll
     for (int m = 0; m < kJmax; ++m) {
       const int col = base + m;
@@ -601,7 +612,7 @@ template <int CIN, int C, int KQ, int LAT = 0>
 __global__ void __launch_bounds__(kTA, 2) frf_feat_kernel(const FrfDev p) {
   using L = LayA<CIN, C>;
   constexpr int NT = L::NT, NW = kTA / 32;
-  constexpr int MAXIT = (2 * 3 * 144 + kTA - 1) / kTA;                      // input items per thread (W <= 288)
+  constexpr int MAXIT = (2 * 3 * (kW / 2) + kTA - 1) / kTA;                 // input items per thread (W <= 288)
   extern __shared__ __align__(16) unsigned char smem[];
   constexpr int W = kW, H = kH;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
@@ -663,9 +674,13 @@ __global__ void __launch_bounds__(kTA, 2) frf_feat_kernel(const FrfDev p) {
 #pragma unroll
         for (int c = 0; c < 3; ++c) q[it][c] = make_uint4(0u, 0u, 0u, 0u);
         if (i < items && gy >= 0 && gy < H) {
+#if FRF_GREY_DIRECT
+          q[it][0] = __ldg(reinterpret_cast<const uint4*>(p.lr) + (static_cast<size_t>(v * p.runs + run) * H + gy) * Wc + cx);   // 2 grid pixels
+#else
           const __half* src = p.lr + ((static_cast<size_t>(v * p.runs + run) * (H >> 1) + (gy >> 1)) * Wc + cx) * 48 + (gy & 1) * 8;
 #pragma unroll
           for (int c = 0; c < 3; ++c) q[it][c] = __ldg(reinterpret_cast<const uint4*>(src + c * 16));
+#endif
         }
       }
 #pragma unroll
@@ -680,6 +695,9 @@ __global__ void __launch_bounds__(kTA, 2) frf_feat_kernel(const FrfDev p) {
             *reinterpret_cast<uint2*>(dst + c * 4) = make_uint2(q[it][c].x, q[it][c].z);        // pixel 2cx:   (i0 j0, i0 j1, i1 j0, i1 j1)
             *reinterpret_cast<uint2*>(dst + CIN + c * 4) = make_uint2(q[it][c].y, q[it][c].w);  // pixel 2cx+1
           }
+        } else if (FRF_GREY_DIRECT) {                                       // the grey pair as it is: (i0 j0, i0 j1, i1 j0, i1 j1) per pixel
+          *reinterpret_cast<uint2*>(dst) = make_uint2(q[it][0].x, q[it][0].y);
+          *reinterpret_cast<uint2*>(dst + CIN) = make_uint2(q[it][0].z, q[it][0].w);
         } else {                                                            // grey: mean of the three colours
           float s[8];
 #pragma unroll
@@ -777,9 +795,9 @@ __global__ void __launch_bounds__(kTA, 2) frf_feat_kernel(const FrfDev p) {
     float d = has ? sD[x] : 0.f;
     bool fin = isfinite(d);
     float d0 = fin ? d : 0.f;
-    float xm = __fsub_rn(static_cast<float>(x), d0);                       // x - d
+    float xm = __fsub_rn(static_cast<float>(x + kWX0), d0);                // x - d (in the 288-column grid's numbers)
     float basef = floorf(__fsub_rn(xm, p.span));
-    int base = static_cast<int>(fmaxf(fminf(basef, 1e6f), -1e6f));
+    int base = static_cast<int>(fmaxf(fminf(basef, 1e6f), -1e6f)) - kWX0;
     const bool latc = !LAT || (x & (p.lx - 1)) == 0;                        // lattice mode: this lane's pixel is a lattice column
     float cc[kJmax], nn[kJmax], mm[kJmax];
 #pragma unroll
@@ -933,7 +951,7 @@ __global__ void __launch_bounds__(kTA, 2) frf_feat_kernel(const FrfDev p) {
     zv[2] = log1pf(d0);
     zv[3] = 0.25f * __logf(__fdividef(cf, 1.f - cf));
     zv[4] = 0.25f * __logf(__fdividef(oc, 1.f - oc));
-    zv[5] = fminf(fmaxf(__fdividef(xm, static_cast<float>(W - 1)) * 2.f - 1.f, -1.f), 1.f);
+    zv[5] = fminf(fmaxf(__fdividef(xm, static_cast<float>(W + 2 * kWX0 - 1)) * 2.f - 1.f, -1.f), 1.f);
     __sincosf(6.2831855f * __fsub_rn(xm, floorf(xm)), &zv[7], &zv[6]);
     FeatBlk<LAT>::cues(p, sD, sVL, run, y, x, d0, K, zv);                  // block mode (LAT 2): the block cues, the other pixels' flags
     uint4* zo = reinterpret_cast<uint4*>(p.z + pix * kZp);
@@ -4779,6 +4797,7 @@ struct Handle {
   cudaEvent_t det_fork = nullptr, det_join = nullptr;                       // stream before the head, joined before the smoothing)
   int s2d_part = 0;                                                         // timing builds (-DFRF_DEBUG_ENV -DFRF_S2D_TIMING) only: 1 / 2 = only the
                                                                             // first / second head kernel; always 0 otherwise
+  bool nocopy = false;                                                      // round 37: the smoothed result stays in dout (frf_output)
   std::string desc;
   Handle() = default;
   Handle(const Handle&) = delete;
@@ -4819,7 +4838,7 @@ WsLayout Layout(const Blob& b, int H, int W, int runs) {
 
 int CheckGrid(int H, int W, int runs) {
   if (H != kH) return Fail("H must be 224 (the feature kernel is compiled for the F7 grid)");
-  if (W != kW) return Fail("W must be 288 (the feature kernel is compiled for the F7 grid width)");
+  if (W != kW) return Fail("W must be " + std::to_string(kW) + " (the feature kernel is compiled for that grid width)");
   if (runs <= 0) return Fail("runs must be positive");
   return 0;
 }
@@ -5400,8 +5419,10 @@ int frf_run_part(void* hv, int part, const void* lr, const void* vl, const void*
     else if (p.smr == 3 && dec59) frf_smooth_fast_kernel<3, 5, 9><<<grid, blk, 0, st>>>(p);
     else if (p.smr == 2 && nodec) frf_smooth_fast_kernel<2, 0, 0><<<grid, blk, 0, st>>>(p);
     else frf_smooth_kernel<<<grid, blk, 0, st>>>(p);
-    const cudaError_t e2 = cudaMemcpyAsync(p.disp, p.dout, h->d_bytes, cudaMemcpyDeviceToDevice, st);
-    if (e2 != cudaSuccess) return Fail(std::string("frf_run (smoothing copy): ") + cudaGetErrorString(e2));
+    if (!h->nocopy) {                                                       // (round 37: frf_set_nocopy: the caller reads frf_output)
+      const cudaError_t e2 = cudaMemcpyAsync(p.disp, p.dout, h->d_bytes, cudaMemcpyDeviceToDevice, st);
+      if (e2 != cudaSuccess) return Fail(std::string("frf_run (smoothing copy): ") + cudaGetErrorString(e2));
+    }
   }
   const cudaError_t e = cudaGetLastError();
   if (e != cudaSuccess) return Fail(std::string("frf_run: ") + cudaGetErrorString(e));
@@ -5411,6 +5432,15 @@ int frf_run_part(void* hv, int part, const void* lr, const void* vl, const void*
 int frf_run(void* h, const void* lr, const void* vl, const void* vr, void* disp, const void* occ, const void* conf, void* stream) {
   return frf_run_part(h, 0, lr, vl, vr, disp, occ, conf, stream);
 }
+
+int frf_set_nocopy(void* hv, int on) {
+  if (!hv) return Fail("frf_set_nocopy: null handle");
+  Handle* h = static_cast<Handle*>(hv);
+  if (on && h->p.smr <= 0) return Fail("frf_set_nocopy: needs the smoothing on (its output buffer is what frf_output returns)");
+  h->nocopy = on != 0;
+  return 0;
+}
+void* frf_output(void* hv) { return hv ? static_cast<Handle*>(hv)->p.dout : nullptr; }
 
 size_t frf_copy_buffer(void* hv, int which, void* dst, void* stream) {
   if (!hv || (which != 0 && which != 1)) {

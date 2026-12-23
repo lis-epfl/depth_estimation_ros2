@@ -20,107 +20,117 @@ depth_estimation_node:
     # <package>/config/calibration/kalibr_imucam_chain.yaml. Per-drone settings that must survive updates of the package go
     # into <package>/config/calibration/drone_params.yaml (same format as this file; loaded last when it exists).
     # calibration_file: "/absolute/path/kalibr_imucam_chain.yaml"
-    # Optional non-radial lens terms of the self-calibration: a file with "p1,p2,s;..." for the four cameras, or the VIO's
-    # flight_stiffness.env (OV_NONRADIAL line). Set by the launch file when the calibration comes from ~/vio_calib/current.
-    # lens_terms_file: "/absolute/path/lens_terms.env"
+    # Lens terms that belong to the calibration (non-radial part of the self-calibration): "" = flight_stiffness.env (OV_NONRADIAL line) or lens_terms.env
+    # ("p1,p2,s;..." for the four cameras) beside the calibration file, if there is one (the log names it); a path = that file; "none" = without.
+    # A calibration that was made with them is wrong without them: the distances of our drones are 7 - 17 % off then.
+    # lens_terms_file: ""
     # Radius of the lens image circle in focal lengths, per camera (self-calibration "theta_max"); 0 = use lens_fov_limit_deg.
     lens_theta_max: [0.0, 0.0, 0.0, 0.0]
     # Half field of view used when lens_theta_max is 0.
     lens_fov_limit_deg: 103.0
+    # Distance between neighbouring cameras on the drone, lens to lens, in metres. The node warns at the start when the calibration file says something else (by more than 10 %):
+    # every obstacle would be measured wrong by the same factor. 0.15 = OmniNxt (good files of nxt3, nxt6 and nxt10: 0.145 to 0.152); 0 = only compare the four distances of the file with each other.
+    camera_distance: 0.15
     # Folder with cam0.png..cam3.png (camera resolution, 255 = keep, 0 = drone body / propeller guard). "" = no masks.
-    # Default (set by the launch file): <package>/config/body_masks/fleet, a mask that is safe for every drone of the fleet.
-    # A mask made for the drone (scripts/make_body_masks.py) keeps more of the view.
+    # Set by the launch file (argument body_mask). With network f9: the mask made on this drone, <package>/config/calibration/body_masks/<drone>, else the
+    # package's, <package>/config/body_masks/<drone>, else none; with f8 and f7: the common mask <package>/config/body_masks/fleet
+    # (docs/calibration_and_masks.md). Everything a mask hides stays without points, and a map builder may take that for free space.
     # body_mask_dir: "/absolute/path/body_masks/nxt7"
     # Optional 4x4 row-major transform from the calibration (IMU) frame to the frame the points are published in.
     # Leave it out when the IMU frame is the drone frame (x forward, y left, z up).
     # body_from_calib: [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, 0.0, 0.0, 1.0]
 
     # ---------------------------------------------------------------------------------------------- network
-    # Depth MODE (README "Modes"): what runs after the cameras. Set by the launch argument depth_mode (default "refine"), NOT in this
-    # file: an entry here would win over the launch argument (as for pointcloud_frame_id). For one drone it may go into
-    # config/calibration/drone_params.yaml.
-    # (GPU times below: Orin NX at 612 MHz, the network at the standard column rate, columns:=1.)
-    #   "f7"      the network alone (no refinement stage): 36.4 ms of GPU per set.
-    #   "refine"  the network + the fine refinement stage refine_model below (default f7_refine_r26_fast.frf): 38.4 ms. The default.
-    #   "refine4" F7 + refinement 4 (round 33's method: a learned choice of the foreground / background side at F7's upsampling head
-    #             with a thin-structure veto, the round-28 stage with the learned protection mask of its rule, a second smoothing pass,
-    #             a band-stop of the stage's correction and a same-surface window lookup), with its own engine
-    #             models/<network>_b224_s2d_t6s.plan (made by scripts/download_models.py), at the standard column rate. 43.1 ms at 612 MHz: it does NOT keep 25 Hz at the
-    #             fleet's 612 MHz GPU cap (the node publishes 24 of 25 sets per second); 29.8 ms at 918 MHz. Development sets on the Orin, pixels off by more
-    #             than 10 %: 0.3-7 m 4.72 % (refine 5.13 %), 8-12 m 9.14 % (refine 10.23 %); thin / wire / line detection better or
-    #             equal. Its files and settings are fixed (refine_model / refine_model2 / protect_model / disp_offset are not used).
+    # depth_mode, network, columns, fast_engine and safe_cloud are set by the launch arguments of the same names, NOT in this file: an entry here
+    # would win over the launch argument (as for pointcloud_frame_id). For one drone they may stand in config/calibration/drone_params.yaml.
+    # What they mean: docs/how_it_works.md
+    #   depth_mode   "f7" (the network alone) | "refine" (+ the refinement stage, the default) | "refine4" (most accurate range, slower: for recordings)
     # depth_mode: "refine"
     #
-    # NETWORK, COLUMNS, SAFE CLOUD (README "Networks", "Finer columns", "Safe cloud"): set by the launch arguments network (default
-    # "f8"), columns (default "auto": 2 with network f8 in the modes f7 and refine, else 1) and safe_cloud (default "true"), NOT in
-    # this file: an entry here would win over the launch argument. Default since 2026-12-21: f8 at twice the column rate with the
-    # safe cloud, about 15 clouds per second on an Orin NX at 612 MHz; columns:=1 gives 25. The behaviour before that date is
-    # network:=f7 columns:=1 safe_cloud:=false.
+    #   network      WHICH VERSION FLIES: "f9" (2026-12-23: up to 30 clouds per second, sees more near obstacles; not flown yet) | "f8" (2026-12-21, the default) |
+    #                "f7" (the first one, trained with synthetic pictures only). For one drone: this line in config/calibration/drone_params.yaml.
+    #                The settings marked [f9] below have the default given there with f9 only; with f8 and f7 they are off, as in the version of 2026-12-21.
+    #   columns      0.0 = 2.0 with the networks f9 and f8 in the modes f7 and refine, else 1.0
+    #   fast_engine  the engine of f9: auto (default: f8 takes over, with an ERROR line, if it cannot run) | true (the node stops then) | false (docs/engines.md)
+    #   safe_cloud   true (default): points where the node is unsure, so that a map that clears directions without points stays closed there
     # network: "f8"
     # columns: 0.0            # 0 = the default of the network and the mode
     # safe_cloud: true
     # safe_fill_radius: 8     # window pixels (2.2 per degree) within which a trusted surface is looked for
+    # [f9] The trust a reading needs follows the surfaces around it, and an uncertain near reading gives a (thinned) point where nothing else
+    # does, so that the map does not clear that direction. The defaults (write the decimal points):
+    # Do not switch it off in flight with f9: without it nothing stops the map's rays in 10 to 17 % of the surfaces nearer than 1.5 m (docs/how_it_works.md).
+    # own_reading_rule: true
+    # safe_near_range: 4.0    # [m]
+    # safe_near_trust: 0.10
+    # safe_sparse_cell: 0.1   # [m] at most one uncertain point per cell (one ends the map's ray, ten mark an obstacle); 0.0 = all of them
+    # covered_camera_voxel: 0.2   # [f9] [m] voxel size of the map builder. A camera whose picture shows nothing (covered lens, no light): its readings are left out
+    #   (a pair of cameras that measures next to nothing, e.g. behind a fogged lens: the uncertain readings closer than 1 m)
+    #   and its side gets a few points close to the drone that keep the map builder from clearing it; 0.0 = off (docs/how_it_works.md)
+    # safe_stop_factor: 0.8   # such a point stands at this share of the distance read
 
     # TensorRT engine built on this machine by scripts/download_models.py (or scripts/build_engine.py). Default: the depth mode's engine
-    # in the models folder (the launch file passes <package>/models): <network>_b224_s2d_c20.plan at twice the column rate (the
-    # default with f8), <network>_b224_s2d.plan at the standard rate, <network>_b224_s2d_t6s.plan for refine4.
+    # in the models folder (the launch file passes <package>/models): f9_b224_s2d_c20_ops.plan for f9 (the fast engine), f8_b224_s2d_c20.plan for f8 (at twice
+    # the column rate), <network>_b224_s2d.plan at the standard rate, <network>_b224_s2d_t6s.plan for refine4. A file *_ops.plan given here counts as network f9.
     # engine_path: "/absolute/path/f7_b224_s2d.plan"
 
-    # Learned fine refinement stage of depth mode "refine" (README "Fine refinement stage"): refines the disparity on the native 4.4 px/deg image pair after the
-    # network. Round-26 weights (f7_refine_r26_fast.frf, the default since 2026-12-08; a version-4 weights file, read by this package's
-    # round-26 build only): the round-25 stage with its similarities computed on every second row and its head on 2 x 1 pixel blocks
-    # (two 3x3 layers, 32 wide, the second dilated), trained on from the round-25 weights with the TensorRT engine's disparity offset
-    # simulated (the weights remove that offset themselves: keep disp_offset off). Development sets with the shipped engine's offset,
-    # pixels off by more than 10 % at 8-12 m: 10.26 % (round-25 weights f7_refine_r25.frf) -> 9.99 % (these); fewer false alarms next
-    # to wires, better on every row of the real-flight check; thin / wire detection 0.2-0.4 points lower than f7_refine_r25.frf.
-    # MEASURED on the Orin NX (2026-12-08): 38.78 ms of GPU per set (network alone 36.76 ms; the 25 Hz budget is 40 ms) and 25.0 clouds
-    # per second with none skipped at 25 Hz in. Other weights in models/ (README): "f7_refine_r25.frf" (round 25, the default until
-    # 2026-12-08: 39.37 ms, the best thin-structure / cable detection), "f7_refine_r26_min.frf" (round 26: 38.47 ms),
-    # "f7_refine_r25_fast.frf" (round 25, 39.09 ms), "f7_refine_r24c2w.frf" (round-24 default, 39.36 ms), "f7_refine_r24.frf" (39.33 ms),
-    # "f7_refine_r24_fast.frf" (39.07 ms), "f7_refine_r24c2.frf" (39.20 ms), "f7_refine.frf" (round 23, 39.52 ms). A weights file in
-    # <package>/models or an absolute path; "" = off (exactly the pipeline without the stage).
-    # CC BY-NC 4.0 weights.
-    refine_model: "f7_refine_r26_fast.frf"
-    # Optional SECOND refinement pass of mode "refine" (round 28): the stage run again on the first pass's output with its own weights
-    # file (each pass moves the disparity by at most 1.5 grid px); needs refine_model; "" = off. None is shipped. CC BY-NC 4.0 weights.
+    # Weights of the refinement stage of depth mode "refine": a file in <package>/models or an absolute path. "auto" (the default when nothing is set) =
+    # f7_refine_r37c2b.frf with f9, f7_refine_r26_fast.frf with f8 and f7. The other files and what they are good for: docs/refinement.md.
+    # Without the stage: depth_mode "f7" ("" is the same as "auto"). CC BY-NC 4.0 weights.
+    # It is left out here on purpose: a package that was built before this version takes the word "auto" for the name of a file and stops.
+    # refine_model: "auto"
+    # Weights of a second pass of the stage; "" = off. None is shipped. f9 cannot run with it.
     # refine_model2: ""
 
-    # Correction of the TensorRT engine's constant disparity offset against the network it was built from (grid px, added to every
-    # disparity > 0). The shipped Orin engine reads 0.0165 px low (+0.9 % range at 10 m); 0.0165 removes that bias and gives 0.2 points
-    # fewer wrong pixels at 8-12 m with the refinement stage, but 0.07 points more false alarms next to wires (the engine's bias was
-    # hiding some). Off by default; only valid for the engine it was measured on, and only with the older refinement weights:
-    # the round-25 and round-26 weights (f7_refine_r25*.frf, f7_refine_r26*.frf, the default included) remove the offset themselves
-    # (keep this off with them).
-    # disp_offset: 0.0165
+    # Constant correction of a standard engine's shift, in grid pixels. The default weights of the refinement stage correct it themselves: leave it at 0.0
+    # (docs/refinement.md). f9 cannot run with any other value.
+    # disp_offset: 0.0
 
-    # Learned protection mask for the refinement stage's rule in mode "refine" (round 30; README "Protection mask"; part of mode
-    # "refine4"): restricts the stage's edge rule to the pixels near thin structures. Needs a refine_model with the rule it was trained
-    # for: "f7_refine_r28_xsm65_p1.frf" (with the shipped default the node stops at startup and says so). "" = off. CC BY-NC 4.0 weights.
+    # Learned mask for thin objects in mode "refine" (docs/refinement.md); "" = off. Only with refine_model "f7_refine_r28_xsm65_p1.frf": with any other
+    # file the node stops at the start and says so. f9 cannot run with it. protect_threshold 0.0 = the threshold in the file (0.10). CC BY-NC 4.0 weights.
     # protect_model: "f7_protect_r30.fpd"
-    # Threshold on the mask's probability; 0 = the file's own (0.10).
     # protect_threshold: 0.0
 
     # Blur and resample the fisheye images on the GPU (true, recommended: about 1 ms of GPU time instead of about 25 ms of four CPU
     # cores on the Orin NX) or on the CPU with OpenCV (false).
     gpu_preprocessing: true
 
+    # [f9] Decode the camera images while the others of their set still arrive, JPEG images with the package's own decoder and only the half of the
+    # pixels that the network looks at (true), or with OpenCV when the set is complete (false). The clouds are the same, bit for bit (checked at
+    # the start; what the decoder does not know or finds damaged goes to OpenCV): they come about 6 ms sooner and take a quarter less CPU
+    # (docs/performance.md).
+    # fast_decode: true
+
+    # [f9] AT MOST SO MANY CLOUDS PER SECOND (README "Before you fly"): set by the launch argument max_rate (15 with f9; 0 = a cloud for every set of images: f8 and f7, which
+    # are slower than the cameras), NOT in this file: an entry here would win over the launch argument. The sets in between are left out before they are decoded, by their stamps: of 30 sets per second every
+    # second one is used with 15 (and with 25 as well: the next step is 30). This is the rate at the start, without a map builder, and while the map builder is not cured or
+    # needs longer than the time between two sets: it works on the clouds one after the other, and its map would fall behind by its whole queue.
+    # max_rate: 15.0
+    # true (default): EVERY set of images gives a cloud as long as THE MAP BUILDER IS CURED AND KEEPS UP. Cured: it has the parameter border_fault_cured, which the patch
+    # docs/map_builder_faults.patch gives it. Without the patch one point on the border of the map can end the map builder in flight; that comes with the clouds, twice as often
+    # with twice as many, so the node asks for this name and else stays at max_rate (docs/map_builder.md). Keeps up: the node hears that from the maps
+    # (env_builder_msgs/VoxelGridStamped of the node that reads its clouds; nothing to set): for 2 s each cloud has got its map within 0.85 of the time between two sets (28 ms at
+    # 30 per second, the way of the cloud included), and no map comes when one cloud is left out as a test. It is max_rate again 0.1 to 0.2 s after the maps begin to take longer
+    # than 0.95 of that time or stay away, also when the network itself needs longer than that. false: never more than max_rate. Every set is twice the work for the GPU, for this
+    # node and for the map builder: tried on the Orin NX beside the real map builder and other busy programs, not in flight.
+    max_rate_auto: true
+
+    # true: A FINISHED CLOUD WAITS UNTIL THE DRONE'S POSE FOR IT HAS ARRIVED (docs/map_builder.md "The pose"). The map builder looks up the pose at the time of the pictures without
+    # waiting, and throws a cloud away that comes before its pose. For poses that come late or seldom: the onboard odometry, a frame with 10 poses per second, a test on a desktop
+    # computer. The node listens on /tf for the frame of the clouds (pointcloud_frame_id); a cloud waits for 0.2 s at most, and not at all while no pose comes. With the motion
+    # capture (240 poses per second) the pose is there first on a drone, and nothing changes. false: a cloud goes out when it is finished.
+    wait_for_pose: false
+
     # ---------------------------------------------------------------------------------------------- output
     # Frame of the published points: the drone body frame (x forward, y left, z up). It is set by the launch argument
-    # pointcloud_frame_id (default "drone_centroid"; swarm-nxt passes the drone's name) and must NOT be set in this file:
-    # an entry here wins over the launch argument, and every cloud then carries this value whatever the launch is given
-    # (until 9 Dec 2026 this file set "drone_centroid", a frame the planner's map builder does not know on a drone: it
-    # rejected every cloud and the planner got no map).
+    # pointcloud_frame_id (default "drone_centroid"; swarm-nxt passes the drone's name) and must NOT be set in this file: an entry here
+    # wins over the launch argument, and a map builder that does not know the name throws every cloud away.
     publish_combined_pointcloud: true
     combined_pointcloud_topic: "/depth/pointcloud/combined"
     # Also one cloud per camera on /depth/pointcloud/cam_0 .. cam_3 (only built when someone subscribes)
     publish_camera_pointclouds: false
-    # Keep a point when the network's trust in it (confidence x visibility, 0..1) is at least this. Lower = more points,
-    # more wrong ones; 0.9 is the setting of the flight videos. 0.7 for the swarm since 9 Dec 2026: the three-drone flight of
-    # 8 Dec replayed through the planner's map builder (10 points per voxel) at 0.5 .. 0.9. Against 0.9, the map at 0.7 shows
-    # 126 % of the structure the 0.9 map confirms (145 % beyond 4 m), with 22 persistent voxels per map that the 0.9 map
-    # never confirms; 0.5 shows 133 % with 76 of those, 0.8 119 % with 5. Below 0.9 the other drones are in the cloud (4
-    # points per view at 0.9, 44 at 0.7, 85 at 0.5): the map builder has to cut them out, which its sphere around each
-    # drone's /tf position does (0.35 m: a false voxel next to a drone in 0.06 % of the views at 0.7, 0.16 % at 0.5).
+    # Trust (0 to 1) from which a reading is a surface. Lower = more points and more wrong ones. Keep 0.7 on the drone: chosen with a replay of a
+    # three-drone flight through the fleet's map builder, and the cloud rule above was tuned with it (docs/parameters.md).
     trust_min: 0.7
     # Range limits in metres from the camera, and the pixel step (1 = every pixel, 2 = every second in both directions).
     range_min: 0.3
@@ -132,9 +142,26 @@ depth_estimation_node:
     # Field of view reported by the ~/get_camera_info service for each camera (the planner clears free space inside it).
     # The node measures 120 x 120 deg per camera, centred 8 deg above the horizontal, without the corners: inside 120 x 100 deg
     # more than 99.6 % of the directions have a value. Keep the reported cone inside that.
+    # camera_info_vfov_deg: 0.0 = work the view out from the calibration and the body masks (hfov and tilt below are then not used), so that
+    # no direction is reported that no camera pair sees. For a drone that flies with the common masks "fleet": they hide directions inside the
+    # fixed view, and the map builder loses obstacles there. With the drone's own masks the fixed numbers fit (docs/map_builder.md).
+    # camera_info_cones: 4 = one cone per stereo pair, 8 = two per camera (slightly fewer false obstacles, but twice as many tests per point
+    # and other drone in the map builder).
     camera_info_hfov_deg: 110.0
     camera_info_vfov_deg: 100.0
     camera_info_tilt_deg: 8.0
+    camera_info_cones: 4
+
+    # ---------------------------------------------------------------------------------------------- calibration alarm
+    # About once per second the node compares neighbouring cameras: do they see the same thing on the same row and at the same distance? When they do not,
+    # the calibration file does not fit the cameras: a warning in the log and on /diagnostics (docs/calibration_and_masks.md). It only warns, no point changes.
+    # It rings as well when the lens terms that belong to the calibration are missing (lens_terms_file above).
+    calibration_alarm: true
+    # calibration_alarm_period: 1.0       # [s] between two looks. It speaks when 8 looks in a row agree. Each costs 13 ms of a desktop core, behind all other threads
+    # calibration_alarm_limit_deg: 0.0    # it warns from this row shift on; 0.0 = the tested limit (0.075; the other two limits go with it)
+    # Row map: what this calibration leaves over although it is right. "" = <name of the calibration file>.row_map.yaml next to that file, if it
+    # is there. Made with the launch argument write_row_map:=true on one flight right after a new calibration.
+    # calibration_alarm_map: ""
 
     # ---------------------------------------------------------------------------------------------- diagnostics
     # JPEG picture of the four depth windows on /depth/debug_grid/compressed (every debug_grid_every-th set, only when subscribed)

@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Make the static body masks of one drone: the parts of the drone itself (propeller guard, clips) that each fisheye camera sees.
 
-The cameras look out just above the propeller guard, so its translucent band crosses the lower part of every image. Left in, it gives
-close false points and wrong depth next to it. The node blanks the masked pixels in the network input and never reports a value there.
+The cameras look out just above the propeller guard, so its translucent band crosses the lower part of every image. On the fleet's
+airframe it lies below the view that is measured and a mask is optional; where a part of the drone is in view it can give close false
+points. The node blanks the masked pixels in the network input and never reports a value there. When a mask is needed: docs/calibration_and_masks.md.
 
 Input: a few hundred four-camera sets recorded WHILE FLYING (the scene must move behind the guard), either
     --bag  FLIGHT_BAG            a rosbag2 with the driver's CAM_A..CAM_D/compressed topics (needs rosbag2_py, i.e. a sourced ROS 2), or
     --images DIR                 DIR/cam0 .. DIR/cam3 with the same number of image files each
-and the drone's calibration (--calib kalibr_imucam_chain.yaml). Output in --out DIR:
-    cam0.png .. cam3.png         camera resolution, 8 bit, 255 = keep, 0 = body        (give this folder to the node as body_mask_dir)
+and the drone's calibration (--calib kalibr_imucam_chain.yaml). Output in config/calibration/body_masks/<name of this computer> of the
+package (--drone: another name, --out: another folder). The launch file looks there first, and git does not track it: an update keeps it.
+When the fit of a camera is weak the folder gets the ending _check, and the launch file does not use it.
+    cam0.png .. cam3.png         camera resolution, 8 bit, 255 = keep, 0 = body
     overlay.jpg                  the masks drawn on one frame per camera: CHECK IT BY EYE
     fit.json                     the fitted curves and residuals
 
@@ -19,12 +22,13 @@ Method, per camera: over the frames, the temporal standard deviation of the grey
 also everything below the band (in the rectified pairs that strip is a thin crescent the network fills with the band's near values);
 (5) closing and dilation by 4 px.
 
-    python3 scripts/make_body_masks.py --bag ~/bags/flight1 --calib config/calibration/kalibr_imucam_chain.yaml --out config/body_masks/nxt7"""
+    python3 scripts/make_body_masks.py --bag ~/bags/flight1 --calib config/calibration/kalibr_imucam_chain.yaml"""
 import argparse
 import glob
 import json
 import math
 import os
+import socket
 
 import cv2
 import numpy as np
@@ -206,33 +210,46 @@ def main():
     ap.add_argument('--calib', required=True)
     ap.add_argument('--theta-max', default='0,0,0,0', help="lens image-circle radius in focal lengths per camera (the node's lens_theta_max)")
     ap.add_argument('--fov-limit-deg', type=float, default=103.0)
-    ap.add_argument('--out', required=True)
+    ap.add_argument('--drone', default=socket.gethostname(), help='name of the drone (its computer or its frame), default: this computer')
+    ap.add_argument('--out', default='', help='folder for the masks, default: config/calibration/body_masks/<drone> of this package')
     ap.add_argument('--sets', type=int, default=300)
     ap.add_argument('--band-only', action='store_true', help='mask the band and the parts on it only, not the strip below')
     a = ap.parse_args()
     if bool(a.bag) == bool(a.images):
         raise SystemExit('give --bag or --images')
+    home = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'config', 'calibration')
+    if not a.out and not os.path.isdir(home):
+        raise SystemExit(f'{home} does not exist: run the script from the source folder of the package or give --out')
     cams = load_chain(a.calib); tm = [float(x) for x in a.theta_max.split(',')]
     sets = frames_from_bag(a.bag, a.sets) if a.bag else frames_from_dir(a.images, a.sets)
     if len(sets) < 50:
         print(f'WARNING: only {len(sets)} sets: the statistics need a few hundred frames of a flight')
-    os.makedirs(a.out, exist_ok=True); infos = {}; tiles = []
+    infos = {}; tiles = []; masks = []; weak = []
     for k in range(4):
         sd, E = stats(sets, k)
         body, info, (cx, cy, R_lim) = build(E, sd, cams[k], lens_limit(cams[k], tm[k], a.fov_limit_deg), not a.band_only)
-        cv2.imwrite(os.path.join(a.out, 'cam%d.png' % k), np.where(body, 0, 255).astype(np.uint8)); infos['cam%d' % k] = info
+        masks.append(np.where(body, 0, 255).astype(np.uint8)); infos['cam%d' % k] = info
         print(f'cam{k}: band found in {info["band_cols"]} columns, median |residual| {info["top_resid_px"]:.1f} / {info["bot_resid_px"]:.1f} px, '
               f'{info["band_height_px_centre"]:.0f} px high at the centre; body = {100 * info["body_share_of_lens_disk"]:.1f} % of the lens disk')
         if info['band_cols'] < 200 or max(info['top_resid_px'], info['bot_resid_px']) > 10:
-            print(f'  WARNING cam{k}: weak fit, look at overlay.jpg')
+            weak.append(k); print(f'  WARNING cam{k}: weak fit, look at overlay.jpg')
         img = read(sets[len(sets) // 2][k], False).copy(); red = img.copy(); red[body] = (0, 0, 255)
         img = cv2.addWeighted(img, 0.6, red, 0.4, 0)
         cnts, _ = cv2.findContours(body.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE); cv2.drawContours(img, cnts, -1, (0, 255, 255), 1)
         cv2.circle(img, (int(round(cx)), int(round(cy))), int(round(R_lim)), (255, 255, 0), 1)
         tiles.append(cv2.resize(img, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA))
+    a.out = a.out or os.path.join(home, 'body_masks', a.drone + ('_check' if weak else ''))
+    os.makedirs(a.out, exist_ok=True)                       # all four masks or none: a failure above leaves the old ones as they are
+    for k in range(4):
+        cv2.imwrite(os.path.join(a.out, 'cam%d.png' % k), masks[k])
     cv2.imwrite(os.path.join(a.out, 'overlay.jpg'), np.vstack([np.hstack(tiles[:2]), np.hstack(tiles[2:])]))
     json.dump(infos, open(os.path.join(a.out, 'fit.json'), 'w'), indent=1)
     print(f'wrote {a.out}/cam0..3.png, overlay.jpg (red = masked, cyan = lens limit), fit.json')
+    if weak and a.out.endswith('_check'):
+        print(f'NOT USED by the launch file (an earlier mask of this drone stays in use): weak fit of camera {weak}. Record a flight with more '
+              f'movement, or look at overlay.jpg and, if the masks are right, rename the folder to {a.drone}')
+    else:
+        print('LOOK AT overlay.jpg before the next flight: the launch file uses config/calibration/body_masks/<drone> from the next start on')
 
 
 if __name__ == '__main__':

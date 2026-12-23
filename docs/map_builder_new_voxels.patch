@@ -1,0 +1,57 @@
+--- a/mapping_util/include/mapping_util/map_builder.hpp
++++ b/mapping_util/include/mapping_util/map_builder.hpp
+@@ -67,6 +67,9 @@
+                  ::voxel_grid_util::VoxelGrid &vg_final,
+                  const ::Eigen::Vector3d &start, const ::Eigen::Vector3d &end);
+ 
++  // True if the point (voxels of the current grid) lies in a camera's reported view
++  bool InCameraView(const ::Eigen::Vector3d &pt) const;
++
+   // Vision ClearLine - marks cleared voxels as free in vg_obstacles
+   void ClearLineVision(::voxel_grid_util::VoxelGrid &vg_obstacles,
+                        const ::Eigen::Vector3d &start,
+--- a/mapping_util/src/map_builder.cpp
++++ b/mapping_util/src/map_builder.cpp
+@@ -675,7 +675,16 @@
+         for (int k = 0; k < dim_curr[2]; k++) {
+           Eigen::Vector3i nc(i, j, k);
+           Eigen::Vector3i oc = nc + shift;
+-          shifted_grid.SetVoxelInt(nc, voxel_grid_curr_.GetVoxelInt(oc));
++          if (voxel_grid_curr_.IsInsideGridInt(oc)) {
++            shifted_grid.SetVoxelInt(nc, voxel_grid_curr_.GetVoxelInt(oc));
++          } else {
++            // A voxel that has just entered the grid was never looked at. Where a
++            // camera can look it starts as unknown (0): the next clouds make it
++            // free or occupied. Elsewhere (above / below the views) it starts as
++            // free (-1), as before.
++            Eigen::Vector3d centre = oc.cast<double>().array() + 0.5;
++            shifted_grid.SetVoxelInt(nc, InCameraView(centre) ? 0 : -1);
++          }
+         }
+       }
+     }
+@@ -929,6 +938,24 @@
+   vg = vg_final;
+ }
+ 
++// True if the point (in voxels of the current grid) lies in the view that one of
++// the cameras reports, seen from the pose of the last cloud
++bool MapBuilder::InCameraView(const ::Eigen::Vector3d &pt) const {
++  for (size_t i = 0; i < cameras_in_local_grid_.size(); ++i) {
++    const ::Eigen::Matrix3d r = cameras_in_local_grid_[i].rotation();
++    const ::Eigen::Vector3d x_b = r.col(0), y_b = r.col(1), z_b = r.col(2);
++    const ::Eigen::Vector3d dir =
++        pt - cameras_in_local_grid_[i].translation();
++    const ::Eigen::Vector3d dir_zx = (dir - dir.dot(y_b) * y_b).normalized();
++    const ::Eigen::Vector3d dir_zy = (dir - dir.dot(x_b) * x_b).normalized();
++    if (dir_zy.dot(z_b) > cos(cameras_[i].vfov_radians / 2.0) &&
++        dir_zx.dot(z_b) > cos(cameras_[i].hfov_radians / 2.0)) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ // Vision ClearLine - marks cleared voxels as free (0) in vg_obstacles
+ void MapBuilder::ClearLineVision(::voxel_grid_util::VoxelGrid &vg_obstacles,
+                                  const ::Eigen::Vector3d &start,

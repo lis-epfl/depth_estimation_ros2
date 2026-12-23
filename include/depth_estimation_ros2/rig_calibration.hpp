@@ -26,7 +26,7 @@ constexpr double kPieceBlurSigma = 0.7;              // Gaussian pre-blur of the
 struct CameraCalib {
   double fx = 0, fy = 0, cx = 0, cy = 0;
   double k[4] = {0, 0, 0, 0};          // equidistant (Kannala-Brandt) radial coefficients
-  double p1 = 0, p2 = 0, s = 0;        // optional non-radial lens terms (see README, "lens terms")
+  double p1 = 0, p2 = 0, s = 0;        // optional non-radial lens terms (see docs/calibration_and_masks.md)
   int width = 0, height = 0;
   double R[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};  // camera -> body rotation
   double C[3] = {0, 0, 0};             // optical centre in the body frame [m]
@@ -55,6 +55,9 @@ struct CalibOptions {
 // equidistant), resolution [w, h], and the extrinsics either as T_imu_cam (camera -> IMU/body, OpenVINS), T_cam_imu (its inverse,
 // kalibr) or, without an IMU, T_cn_cnm1 (camera chain; cam0 is then placed with CalibOptions::body_from_calib).
 RigCalib LoadRigCalibration(const std::string& yaml_path, const CalibOptions& opt);
+
+// The file with the lens terms that belongs to a calibration: flight_stiffness.env or lens_terms.env in the folder of the calibration file, or "" (none there, or none in it).
+std::string LensTermsBeside(const std::string& calibration_file);
 
 // Equidistant projection with the non-radial terms: point in the camera frame -> pixel (u, v) and angle from the axis.
 void ProjectFisheye(const CameraCalib& c, const double P[3], double* u, double* v, double* theta);
