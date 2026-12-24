@@ -5,10 +5,10 @@ using namespace sf;
 #define W(p) static_cast<const uint4*>(p)
 static int q_sms() { static int n = 0; if (!n) { int d = 0; cudaGetDevice(&d); cudaDeviceProp p; if (cudaGetDeviceProperties(&p, d)) return 0; n = p.multiProcessorCount; } return n; }
 template <int R, int H, int Wd> static int qi() { const int r = cudaFuncSetAttribute(q_fuse<I8, R, H, Wd>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q_END); return r ? r : cudaFuncSetAttribute(q_fuse<F16H, R, H, Wd>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q_END); }
-int sfu_q_init() { int r = q_sms() ? 0 : 1; r = r ? r : qi<2, 56, 128>(); r = r ? r : qi<4, 56, 128>(); r = r ? r : qi<2, 28, 64>(); return r ? r : qi<4, 28, 64>(); }
+int sfu_q_init() { int r = q_sms() ? 0 : 1; r = r ? r : qi<2, ROWS0, 128>(); r = r ? r : qi<4, ROWS0, 128>(); r = r ? r : qi<2, ROWS1, 64>(); return r ? r : qi<4, ROWS1, 64>(); }
 int sfu_qfuse(int H, int R, const void* z0, const void* t, const void* rng, void* out, int fo, float s0, float so, const void* w, int N, int nr, cudaStream_t st) {
 #define Q_(R, H, WD) if (fo) q_fuse<I8, R, H, WD><<<q_sms(), 32 * QW, Q_END, st>>>(z0, t, static_cast<const float*>(rng), out, s0, so, W(w), N, nr); else q_fuse<F16H, R, H, WD><<<q_sms(), 32 * QW, Q_END, st>>>(z0, t, static_cast<const float*>(rng), out, s0, so, W(w), N, nr)
-  if (H == 56) { if (R == 2) { Q_(2, 56, 128); } else { Q_(4, 56, 128); } } else { if (R == 2) { Q_(2, 28, 64); } else { Q_(4, 28, 64); } }
+  if (H == ROWS0) { if (R == 2) { Q_(2, ROWS0, 128); } else { Q_(4, ROWS0, 128); } } else { if (R == 2) { Q_(2, ROWS1, 64); } else { Q_(4, ROWS1, 64); } }
   return static_cast<int>(cudaGetLastError());
 }
 // returns the number of range values (one per warp) in *nr

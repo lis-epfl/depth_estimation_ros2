@@ -24,7 +24,7 @@ def body_mask_folder(root, choice, names, f9):
     own: the mask made on this drone, config/calibration/body_masks/<name> (git does not track it: an update keeps it), else the one that
     the package has for it, config/body_masks/<name>, else none: on this airframe the propeller guard lies below the view that is measured.
     The common mask 'fleet' hides 4 to 9 % of the view as well, and a map that clears directions without points takes that for free space.
-    auto: own with network f9; fleet with f8 and f7, as in the version of 2026-12-21."""
+    auto: own with the networks f10 and f9; fleet with f8 and f7, as in the version of 2026-12-21."""
     if choice == 'auto':
         choice = 'own' if f9 else 'fleet'
     if choice == 'none':
@@ -92,10 +92,10 @@ def launch_setup(context, *args, **kwargs):
     drone = given or os.path.join(root, 'config', 'calibration', 'drone_params.yaml')
     if given and not os.path.exists(given):
         raise RuntimeError(f'drone_params_file: {given} does not exist (leave the argument out if this drone has no settings of its own)')
-    # WHICH VERSION FLIES (f9 | f8 | f7): the settings file of this drone, else the launch argument. The mask, the pace and the shared memory follow it
+    # WHICH VERSION FLIES (f10 | f9 | f8 | f7): the settings file of this drone, else the launch argument. The mask, the pace and the shared memory follow it
     network = str(entry(drone, 'network') or entry(shared, 'network') or LaunchConfiguration('network').perform(context))
     engine = str(entry(drone, 'engine_path') or entry(shared, 'engine_path') or '')      # (a certain engine file, for tests: the node goes by its name then)
-    f9 = engine.endswith('_ops.plan') if engine else network == 'f9'
+    f9 = engine.endswith('_ops.plan') if engine else network in ('f9', 'f10')      # f10 has the same defaults here
     # defaults that depend on where the package lives; the parameter files below override them when they set the same keys
     defaults = {
         'models_dir': os.path.join(root, 'models'),   # model files and engines (the depth mode picks its engine there)
@@ -123,10 +123,10 @@ def launch_setup(context, *args, **kwargs):
     params.append({'depth_mode': LaunchConfiguration('depth_mode').perform(context)})
     params.append({'network': network})
     # finer columns (auto | 1 | 2): the network's column rate on all four pairs (docs/how_it_works.md); auto (0 for the node) = 2 with
-    # the networks f9 and f8 in the modes f7 and refine, else 1
+    # the networks f10, f9 and f8 in the modes f7 and refine, else 1
     columns = LaunchConfiguration('columns').perform(context)
     params.append({'columns': 0.0 if columns.lower() == 'auto' else float(columns)})
-    # the engine of f9 (auto | true | false): the network with its own GPU kernels and the direct preprocessing (docs/engines.md)
+    # the engine of f9 and f10 (auto | true | false): the network with its own GPU kernels and the direct preprocessing (docs/engines.md)
     params.append({'fast_engine': LaunchConfiguration('fast_engine').perform(context)})
     # the safe cloud (true | false): untrusted pixels become points next to the surface they may belong to (docs/how_it_works.md)
     safe = LaunchConfiguration('safe_cloud').perform(context).strip().lower()
@@ -139,7 +139,7 @@ def launch_setup(context, *args, **kwargs):
         raise RuntimeError(f'write_row_map must be true or false, not {row_map!r}')
     params.append({'calibration_alarm_write_map': row_map in ('true', '1', 'on', 'yes')})
     # at most so many clouds per second, for the map builder that reads them (README "Before you fly"); 0 = one for every set of images; auto = the node's
-    # default for the network: 15 with f9, no limit with f8 and f7, which are slower than the cameras anyway
+    # default for the network: 15 with f9 and f10, no limit with f8 and f7, which are slower than the cameras anyway
     rate = LaunchConfiguration('max_rate').perform(context).strip()
     if rate.lower() != 'auto':
         try:
@@ -176,14 +176,15 @@ def generate_launch_description():
         DeclareLaunchArgument('body_mask', default_value='auto',
                               description="What hides the drone's own parts in the pictures: own (the drone's own mask, config/calibration/body_masks/<drone>, "
                                           "else the package's, config/body_masks/<drone>, else none) | none | the name of a folder there | a path; "
-                                          'the common mask fleet hides 4 to 9 % of the view as well. auto = own with network f9, fleet with f8 and f7 '
+                                          'the common mask fleet hides 4 to 9 % of the view as well. auto = own with the networks f10 and f9, fleet with f8 and f7 '
                                           '(docs/calibration_and_masks.md)'),
         DeclareLaunchArgument('depth_mode', default_value='refine',
                               description='f7 (the network alone) | refine (+ the refinement stage, the fleet setting) | refine4 '
                                           '(+ refinement 4) (docs/how_it_works.md)'),
-        DeclareLaunchArgument('network', default_value='f8',
-                              description='WHICH VERSION FLIES: f9 (2026-12-23, the newest: up to 30 clouds per second, sees more near obstacles, not flown yet) | '
-                                          'f8 (2026-12-21, the default: about 15) | f7 (the first network, synthetic training only). f8 and f7 give the clouds of the version of '
+        DeclareLaunchArgument('network', default_value='f10',
+                              description='WHICH VERSION FLIES: f10 (2026-12-24, THE DEFAULT since then: other drones and small things at their right distance, up to 25 clouds per second, NOT FLOWN YET) | '
+                                          'f9 (2026-12-23: up to 30 clouds per second, not flown yet) | '
+                                          'f8 (2026-12-21, the default until 2026-12-24: about 15) | f7 (the first network, synthetic training only). f8 and f7 give the clouds of the version of '
                                           '2026-12-21. An entry in the settings file of the drone wins (docs/changes.md)'),
         DeclareLaunchArgument('safe_cloud', default_value='true',
                               description='true: a pixel the network measured without trust still gives a point, at the nearest '
@@ -191,22 +192,22 @@ def generate_launch_description():
                                           'points keeps what the network is unsure about; false: only trusted pixels give points; for comparisons '
                                           'on the ground, not for flights (docs/how_it_works.md)'),
         DeclareLaunchArgument('fast_engine', default_value='auto',
-                              description='auto | true | false, for network f9, which runs on an engine with its own GPU kernels. If it cannot run here: '
+                              description='auto | true | false, for the networks f9 and f10, which run on an engine with its own GPU kernels. If it cannot run here: '
                                           'auto = the log says why and network f8 takes over, true = the node stops. false: it is not even tried '
                                           '(docs/engines.md)'),
         DeclareLaunchArgument('columns', default_value='auto',
                               description='auto | 1 | 2: the network at this multiple of the column rate on all four pairs. 2 finds '
-                                          'narrower obstacles; f8 does about 15 instead of 25 clouds per second with it on an Orin NX at 612 MHz, f9 exists for 2 only. '
-                                          'auto = 2 with the networks f9 and f8 in the modes f7 and refine, else 1 '
+                                          'narrower obstacles; f8 does about 15 instead of 25 clouds per second with it on an Orin NX at 612 MHz, f9 and f10 exist for 2 only. '
+                                          'auto = 2 with the networks f10, f9 and f8 in the modes f7 and refine, else 1 '
                                           '(docs/how_it_works.md)'),
         DeclareLaunchArgument('max_rate', default_value='auto',
-                              description='auto = 15 with network f9, no limit with f8 and f7 (they are slower than the cameras anyway). A number: '
+                              description='auto = 15 with the networks f9 and f10, no limit with f8 and f7 (they are slower than the cameras anyway). A number: '
                                           'at most so many clouds per second, evenly spaced (of 30 image sets per second every second one with 15), until '
                                           'the map builder says that its fault is cured (docs/map_builder.md) and has shown that it keeps up with one for every image set, '
                                           'and again when it falls behind (max_rate_auto: true in the parameter file, the default). The others are left out before they are decoded. '
                                           '0: a cloud for every image set, whatever the map builder does (README "Before you fly")'),
         DeclareLaunchArgument('large_messages', default_value='auto',
-                              description='auto = true with network f9, else false. true: 16 MB of shared memory instead of 512 KB for the clouds the node sends (one has about 3 MB), through '
+                              description='auto = true with the networks f9 and f10, else false. true: 16 MB of shared memory instead of 512 KB for the clouds the node sends (one has about 3 MB), through '
                                           'config/fastdds_large_messages.xml: without it more than a quarter of the clouds can come 10 ms late when other programs are busy '
                                           '(docs/performance.md)'),
         DeclareLaunchArgument('write_row_map', default_value='false',

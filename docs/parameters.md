@@ -6,7 +6,7 @@ Defaults in this page are those of the code. Where a parameter file of the packa
 **Which value wins:** an entry in `config/calibration/drone_params.yaml` wins over the launch argument, the launch argument over the parameter file of the package, and that
 over the default in the code. Launch arguments are given with `:=`, entries in a file with a colon (`own_reading_rule: false`).
 
-**Defaults with "`f9`:"** hold with network `f9` only. With `f8` and `f7` these settings are off, as in the version of 2026-12-21 ([which version](../README.md#which-version-f9-f8-or-f7)). Each of them can also be set by hand, with any network.
+**Defaults with "`f9`:"** hold with network `f9` only. With `f8` and `f7` these settings are off, as in the version of 2026-12-21 ([which version](../README.md#which-version-f10-f9-f8-or-f7)). Each of them can also be set by hand, with any network.
 
 **Decimal points:** where the default below has one, the value needs one. `columns: 2` or `range_max: 20` stops the node at the start.
 
@@ -24,7 +24,7 @@ over the default in the code. Launch arguments are given with `:=`, entries in a
 | `calibration_file` | empty | camera chain of this drone; empty: `config/calibration/kalibr_imucam_chain.yaml`, else `~/vio_calib/current/kalibr_imucam_chain.yaml` with its lens terms |
 | `body_mask` | `auto` | `own` (the drone's own mask, else none), `none`, the name of a folder in `config/body_masks`, or a path ([masks](calibration_and_masks.md#body-masks)). `auto` = `own` with `f9`, `fleet` with `f8` and `f7` |
 | `depth_mode` | `refine` | `f7`, `refine` or `refine4` ([modes](how_it_works.md#depth-modes)) |
-| `network` | `f8` | **which version runs**: `f9` (the newest), `f8` (the default) or `f7` (the first, synthetic pictures only). The launch files take the mask, `large_messages` and `max_rate` from it, also when it stands in the drone's settings file |
+| `network` | `f10` | **which version runs**: `f10` (the default since 2026-12-24, [its page](f10.md)), `f9`, `f8` (the version that has flown, the default before) or `f7` (the first, synthetic pictures only). The launch files take the mask, `large_messages` and `max_rate` from it, also when it stands in the drone's settings file |
 | `columns` | `auto` | `auto`, `1` or `2`: how finely the network looks along the picture rows. `auto` = 2 with `f9` and `f8` in the modes `f7` and `refine`, else 1. `f9` exists for 2 only |
 | `safe_cloud` | `true` | safe points where the node is unsure ([cloud rule](how_it_works.md#the-cloud-rule)) |
 | `fast_engine` | `auto` | for `f9`, which runs on the [fast engine](engines.md). `auto`: if it cannot run here, `f8` takes over, with an error line; `true`: the node stops then; `false`: it is not even tried, and `f8` runs with the other settings of `f9` |
@@ -43,7 +43,7 @@ over the default in the code. Launch arguments are given with `:=`, entries in a
 | `sync_policy` | `exact` | `exact`: the four pictures of a set have the same stamp; `approx`: within `sync_slop_seconds` |
 | `sync_slop_seconds` | `0.005` | seconds, for `approx` |
 | `max_rate` | `f9`: `15.0`; else `0.0` | see the launch argument |
-| `max_rate_auto` | `true` | every set gives a cloud as long as the map builder is cured and keeps up. **Cured:** it has the parameter `border_fault_cured`, which [map_builder_faults.patch](map_builder.md#first-two-faults-of-its-own) gives it; the node asks for it. **Keeps up:** the node hears that from the maps of the node that reads its clouds. **To begin:** for 2 s every cloud has got one map, within 0.85 of the time between two sets (28 ms at 30 per second, 34 ms at 25; the way of the cloud counts, about 3 ms, and 10 to 20 ms more with `large_messages:=false`), and no map comes while one cloud is left out as a test. **Back to `max_rate`:** after three maps in a row that took longer than 0.95 of that time (32 ms), when three clouds have no map, when the network itself needs longer than that, and always without a map builder. A try that lasts less than 10 s doubles the wait before the next one, up to one minute. `false`: `max_rate`, whatever the map builder does. [Tests on the Orin and what it costs](map_builder.md#it-must-be-faster-than-the-clouds) |
+| `max_rate_auto` | `true` | every set gives a cloud as long as the map builder is cured and keeps up. (With `f10` every set that the network can begin with in time: [25 of 30](f10.md#the-default-and-how-to-go-back).) **Cured:** it has the parameter `border_fault_cured`, which [map_builder_faults.patch](map_builder.md#first-two-faults-of-its-own) gives it; the node asks for it. **Keeps up:** the node hears that from the maps of the node that reads its clouds. **To begin:** for 2 s every cloud has got one map, within 0.85 of the time between two sets (28 ms at 30 per second, 34 ms at 25; the way of the cloud counts, about 3 ms, and 10 to 20 ms more with `large_messages:=false`), and no map comes while one cloud is left out as a test. **Back to `max_rate`:** after three maps in a row that took longer than 0.95 of that time (32 ms), when three clouds have no map, when the network itself needs longer than that, and always without a map builder. A try that lasts less than 10 s doubles the wait before the next one, up to one minute. `false`: `max_rate`, whatever the map builder does. [Tests on the Orin and what it costs](map_builder.md#it-must-be-faster-than-the-clouds) |
 | `fast_decode` | `f9`: `true`; else `false` | pictures are decoded as they arrive, by the package's own JPEG decoder and only where the network looks. Same clouds, about 6 ms sooner |
 | `gpu_preprocessing` | `true` | pictures are prepared on the GPU. `false`: on the CPU, about 25 ms of four cores; `f9` cannot run then, and the covered-camera check is off |
 
@@ -56,7 +56,7 @@ over the default in the code. Launch arguments are given with `:=`, entries in a
 | `lens_theta_max` | `[0.0, 0.0, 0.0, 0.0]` | radius of each lens's picture circle, in focal lengths; 0 = use the next line |
 | `lens_fov_limit_deg` | `103.0` | degrees from the lens axis up to which a picture is used |
 | `camera_distance` | `0.0`; **`0.15` in both parameter files** | metres between neighbouring cameras on the drone, lens to lens. The node warns at the start if a distance in the calibration file differs by more than 10 %. `0.0` = it only compares the four distances with each other. Another airframe: measure it and set it |
-| `body_from_calib` | empty (= no change) | 4 x 4 transform, row by row, from the calibration's frame to the frame of the points |
+| `body_from_calib` | empty (= no change) | 4 x 4 transform, row by row, from the calibration's frame to the frame of the points ([how to measure it](calibration_and_masks.md#measure-the-turn)) |
 | `body_mask_dir` | set by the launch file | folder with `cam0.png` .. `cam3.png`; empty = no mask |
 
 ## The cloud
@@ -85,10 +85,11 @@ The defaults belong together: they were chosen as one set, for `f9`. With `f8` a
 |---|---|---|
 | `safe_cloud` | `true` | `false`: only trusted readings give points, and `own_reading_rule` has no effect. **Not in flight** |
 | `safe_fill_radius` | `8` | pixels (2.2 per degree) within which a trusted surface is looked for; 1 to 40; larger closes wider gaps and makes objects thicker |
-| `own_reading_rule` | `f9`: `true`; else `false` | `false`: one trust limit for every pixel. **Not in flight with `f9`** |
+| `own_reading_rule` | `f9`: `true`; else `false` | `false`: one trust limit for every pixel. **Not in flight with `f9`**. No effect with `f10`, which has [a rule of its own](f10.md#what-is-different-inside) |
 | `safe_near_range` | `4.0` | metres; an uncertain reading nearer than this still gives a point where nothing else does. `0.0` = off, not in flight |
 | `safe_near_trust`, `safe_near_trust_filled` | `0.10`, `0.10` | from this trust on: where no safe value exists / in front of a safe value that lies farther away |
-| `safe_sparse_cell` | `0.1` | metres; uncertain points are thinned to one per cell of this size (smallest value 0.05). `0.0` = not thinned. Not more than 0.2, the voxel of the map |
+| `safe_sparse_cell` | `0.1`; `f10`: `0.14` | metres; uncertain points are thinned to one per cell of this size (smallest value 0.05). `0.0` = not thinned. Not more than 0.2, the voxel of the map |
+| `safe_share` | `0.1` | `f10` only: 0.05, 0.1 or 0.25. The probability that something stands nearer than the point up to which the map's ray may go. 0.25 leaves more free space near blank walls and misses more thin things ([numbers](f10.md#settings)) |
 | `safe_sparse_trust` | `0.4` | uncertain near readings below this trust are thinned |
 | `safe_stop_factor` | `0.8` | an uncertain near point stands at this share of the distance read (0.3 to 1.0) |
 | `safe_front_stops`, `safe_front_gap` | `true`, `0.1` | a stop point where the surface may come at least this much nearer (metres) than the safe point |

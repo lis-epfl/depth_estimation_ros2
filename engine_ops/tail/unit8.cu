@@ -2,7 +2,7 @@
 #include "tail_update_heads.cuh"
 #include "tail.h"
 using namespace sa;
-constexpr int KH = 56, KW = 128, KB_ = 32 * SG_W; constexpr size_t SK = static_cast<size_t>(ST_SHARED_GROUPS(UP::WC + SG_W, UP::END)) * 512;
+constexpr int KH = ROWS0, KW = 128, KB_ = 32 * SG_W; constexpr size_t SK = static_cast<size_t>(ST_SHARED_GROUPS(UP::WC + SG_W, UP::END)) * 512;
 int st_upd_init() { return static_cast<int>(cudaFuncSetAttribute(k_upd<KH, KW>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(SK))); }
 int st_upd_weight_bytes() { return UP::END * 512; }
 size_t st_upd_workspace_bytes(int N) { return static_cast<size_t>(N) * KH * KW * 256 + 512; }          // only for fp16 inputs: their 8-bit forms and largest values

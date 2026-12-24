@@ -1,6 +1,6 @@
 # How it works
 
-This page describes the node with network `f9` ([which version](../README.md#which-version-f9-f8-or-f7)). What the default `f8` and `f7` do otherwise: they run on standard TensorRT engines without own kernels, their [cloud rule](#the-cloud-rule) is simpler, and they do not
+This page describes the node with network `f9` ([which version](../README.md#which-version-f10-f9-f8-or-f7)). What is different with `f10` stands on [its own page](f10.md). What `f8` and `f7` do otherwise: they run on standard TensorRT engines without own kernels, their [cloud rule](#the-cloud-rule) is simpler, and they do not
 notice a [covered camera](#a-covered-or-black-camera).
 
 ```
@@ -21,7 +21,7 @@ notice a [covered camera](#a-covered-or-black-camera).
    degrees each, centred 8 degrees above the horizon. The view is fixed to the drone: it tilts with it.
 4. **The cloud rule** decides for each pixel whether it gives a measured point, a safe point, a stop point or none.
 
-The network is "F7", a small stereo network for this camera arrangement, trained on synthetic scenes with exact truth and on real fisheye pictures. The default weights are `f8`, the newest ones `f9`, both at twice the column rate ([networks](#networks-and-columns)).
+The network is "F7", a small stereo network for this camera arrangement, trained on synthetic scenes with exact truth and on real fisheye pictures. Its weights are `f8` or, newer, `f9` (the default network, `f10`, is built differently: [its page](f10.md)), both at twice the column rate ([networks](#networks-and-columns)).
 
 ## The second look
 
@@ -67,7 +67,10 @@ What it brings. Share of the directions to a near surface that the cloud leaves 
 Nearly all of this difference comes from the sets in which the drone stands on the floor. In the air surfaces nearer than 1 m were hardly ever open in recorded flights, with or without the rule. There the rule keeps near obstacles from vanishing: obstacles drawn into the pictures were open in
 13 % of their directions without it and in 0.4 % with it (`f8`: 10 %).
 
-**The rule must stay on with `f9`: its limits were set for this network.** With the older rule `f9` leaves more near obstacles open than `f8` (over all sets with drawn obstacles 15.7 instead of 12.5 %; with the rule 1.6 %).
+**The rule must stay on with `f9`: its limits were set for this network.** With the older rule `f9` leaves more open than `f8` on
+the floor close to a standing drone (table above) and on plain things (obstacles drawn into all flights 15.7 instead of 12.5 %; with the rule 1.6 %), and less with drawn columns (3.5 instead of 4.3 %) and drawn wires (21 instead of 37 %).
+This is not because the network sees less in general. With `safe_cloud:=false` for both, `f9` leaves fewer directions open than `f8` in 20 of 24 sets of pictures (flights 6.5 instead of 8.2 %), about as many in two, and more in two: rendered rooms with
+blank walls (43 instead of 40 %) and a rendered house (24 instead of 21 %). But its doubt lies in larger patches, which the older safe points do not reach.
 With `f8` the new rule was not tested enough to be its default.
 
 The rule does not make every single direction safer than the older one (`own_reading_rule: false`). Some rays of the map builder slip through between the thinned stop points: of the rays that end inside 4 m with the older rule, 0.3 to
@@ -121,14 +124,14 @@ Details of the stage: [refinement.md](refinement.md).
 ## Networks and columns
 
 - **`f9`** is `f8` trained further, on the same data and on rendered scenes with blank walls, level bars and wires, with zeros in 26 layers and the 8-bit rounding in the loop. It has an [engine of its own](engines.md#the-fast-engine-network-f9).
-- **`f8`** (default) was trained on synthetic scenes and on real fisheye pictures. **`f7`** saw only synthetic scenes; it measures the wall *behind* a white box in a white hall with full trust. Use `f7` only to repeat
+- **`f8`** (the default until 2026-12-24) was trained on synthetic scenes and on real fisheye pictures. **`f7`** saw only synthetic scenes; it measures the wall *behind* a white box in a white hall with full trust. Use `f7` only to repeat
   old results.
 - **Columns.** The network works on cells of 8 pixels. At `columns: 2.0` a cell is 0.9 degrees wide instead of 1.8. A flat object in the tone of its background needs about three cells to be measured. This is why
   2 is the default. It adds no detail from the cameras (they resolve 4.4 pixels per degree); it makes the network look closer. `f7` and `refine4` have no form for 2.
 
 What `f8` and the finer columns were made for: a flight past a tall box painted in bands, white on white. None of these pictures was used in training.
 
-| 117 sets, 3.3 m and 2.3 m from the box | `f7` | `f8`, columns 1 | `f8`, columns 2 | `f8` with the safe cloud (default), and `f9` |
+| 117 sets, 3.3 m and 2.3 m from the box | `f7` | `f8`, columns 1 | `f8`, columns 2 | `f8` with the safe cloud (its default), and `f9` |
 |---|---|---|---|---|
 | sets in which a ray of the map builder gets through the box | 53 | 18 | 2 | 0 |
 | the box's white top: measured right with trust / behind the box with trust | 14 / 51 % | 24 / 9.4 % | 98 / 0.7 % | as columns 2 |

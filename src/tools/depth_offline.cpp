@@ -27,9 +27,9 @@
 // GPU; --no-graph: launch the GPU stages one by one; --stage-timing: time every GPU stage (synchronises after each).
 // --protect-model FILE [--protect-thr T]: round 30's learned protection mask of the stage's rule (scripts/export_protect.py; T <= 0 or
 //   absent: the file's threshold); needs --refine-model.
-// Without --engine: the node's own choice of the engine in DIR for --network f9|f8|f7 (default f8), --mode (default refine) and --columns
+// Without --engine: the node's own choice of the engine in DIR for --network f10|f9|f8|f7 (default f10, as the node), --mode (default refine) and --columns
 //   (default 0 = the node's rule). --fast auto|true|false = the node's parameter fast_engine (round 37, docs/engines.md): the engine
-//   with the network's own kernels and the direct stages around it. auto (default): for network f9, or for an engine file *_ops.plan;
+//   with the network's own kernels and the direct stages around it. auto (default): for the networks f9 and f10, or for an engine file *_ops.plan;
 //   true: for any engine given with --engine; false: never (with network f9: the engine of f8 in its place). --engine-ops FILE: another kernel library.
 //   There is no fall-back here: what cannot run is an error. --self-test: the node's start-up check of the fast engine first.
 // --calibration-watch FILE: the node's calibration alarm (docs/calibration_and_masks.md) over the sets of the list, which are taken to be one second apart: one line per set
@@ -368,20 +368,20 @@ int main(int argc, char** argv) {
     // the engine: the file given, or what the node would load from --models
     const std::string fast = get("fast", "auto");
     if (fast != "auto" && fast != "true" && fast != "false") throw std::runtime_error("--fast must be auto, true or false");
-    bool use_fast = false, f9 = false;             // f9: with --cloud node, the cloud rule that belongs to it
+    bool use_fast = false, f9 = false, f10 = false;   // f9: with --cloud node, the cloud rule that belongs to f9 (and f10: what differs with it)
     if (!a.count("engine")) {
       if (!a.count("models")) throw std::runtime_error("--engine FILE or --models DIR is required");
       if (!a.count("mode")) a["mode"] = "refine";
-      const std::string net = get("network", "f8"), mode = a["mode"];
-      if (!F7Pipeline::KnownNetwork(net)) throw std::runtime_error("--network must be f9, f8 or f7");
-      f9 = net == "f9";
+      const std::string net = get("network", "f10"), mode = a["mode"];
+      if (!F7Pipeline::KnownNetwork(net)) throw std::runtime_error("--network must be f10, f9, f8 or f7");
+      f9 = F7Pipeline::IsFastNetwork(net); f10 = net == "f10";
       double col = std::stod(get("columns", "0"));
       if (col == 0) col = net != "f7" && mode != "refine4" ? 2 : 1;
       if (!a.count("hx")) a["columns"] = std::to_string(col);
       const std::string ff = fast == "false" ? "" : F7Pipeline::FastEngineFile(mode, net, col, flags.count("second-look") > 0);
       if (f9 && fast != "false" && ff.empty())
-        throw std::runtime_error("network f9 exists for columns 2 and the modes f7 and refine only (--fast false: the engine of f8 in its place)");
-      if (fast == "true" && ff.empty()) throw std::runtime_error("--fast true: only network f9 has a fast engine");
+        throw std::runtime_error("network " + net + " exists for columns 2 and the modes f7 and refine only (--fast false: the engine of f8 in its place)");
+      if (fast == "true" && ff.empty()) throw std::runtime_error("--fast true: only the networks f9 and f10 have a fast engine");
       if (flags.count("second-look") && ff.empty()) throw std::runtime_error("--second-look needs network f9 on the fast engine");
       std::string f = F7Pipeline::EngineFileForMode(mode, net);
       if (col != 1) f.insert(f.size() - 5, col == 1.5 ? "_c15" : "_c20");
@@ -390,6 +390,7 @@ int main(int argc, char** argv) {
     } else {
       if (flags.count("second-look")) throw std::runtime_error("--second-look goes with --models; a file given as --engine says itself how many pairs it takes");
       f9 = use_fast = fast == "true" || (fast == "auto" && F7Pipeline::IsFastEngineFile(a["engine"]));
+      f10 = f9 && F7Pipeline::FastNetworkOf(a["engine"]) == "f10";
     }
 
     PiecePreprocessor pre(rig, keep);
@@ -437,6 +438,8 @@ int main(int argc, char** argv) {
       po.grid_w = po.hx == 1.5 ? 384 : po.hx == 2.0 ? 512 : 0;
     }
     Refine4Options(a, flags, &po);
+    po.safe_share = std::stof(get("safe-share", get("cloud", "trusted") == "node" ? std::to_string(kSafeShare) : "0"));   // networks with two values per cell: the trust of an uncertain pixel says where its ray may end
+    po.fair_trust = std::stof(get("fair-trust", std::to_string(kFairTrust)));      // an uncertain pixel of at least this trust may mark an obstacle together with its neighbours
     if (use_fast) {
       F7Pipeline::SetFast(&po, a["engine"]);
       po.engine_ops_file = get("engine-ops", "");
@@ -466,10 +469,15 @@ int main(int argc, char** argv) {
     if (own_rule != "0" && own_rule != "1" && own_rule != "true" && own_rule != "false") throw std::runtime_error("--own-rule must be 0 or 1");
     cl.own_rule = own_rule == "1" || own_rule == "true";       // own reading or safe value by what lies around the pixel (own_or_fill.hpp)
     cl.rule.near_range = std::stof(get("safe-near", "4"));    // 0: an uncertain near reading gives no point
+    cl.sure_rule = pipe.Probabilities() && po.safe_share > 0.f && cl.safe_fill_radius > 0;   // the network says itself where an uncertain ray may end (sure_or_safe.hpp)
+    cl.sure.near_range = cl.rule.near_range;
+    cl.sure.support = std::stoi(get("safe-support", "6"));
+    cl.sure.around = std::stoi(get("safe-around", "8"));       // 0: the network's safe value alone ends the ray
+    cl.sure.company = std::stoi(get("safe-company", std::to_string(SureRule().company)));   // so many of its 24 neighbours must end as near as a stop; 0: every stop stays
     cl.rule.near_trust = std::stof(get("safe-near-trust", "0.10"));
     cl.rule.near_trust_filled = std::stof(get("safe-near-trust-filled", "0.10"));
-    cl.sparse_cell = std::stof(part("safe-sparse", "0", "0.1"));
-    if (cl.sparse_cell > 0.f) cl.sparse_cell = std::max(0.05f, cl.sparse_cell);      // at most one of the uncertain points per cell of this size [m] (0 = all; the node's default: 0.1)
+    cl.sparse_cell = std::stof(part("safe-sparse", "0", f10 ? "0.14" : "0.1"));
+    if (cl.sparse_cell > 0.f) cl.sparse_cell = std::max(0.05f, cl.sparse_cell);      // at most one of the uncertain points per cell of this size [m] (0 = all; the node's default: 0.1, with f10 0.14)
     cl.sparse_trust = std::stof(part("safe-sparse-trust", "1", "0.4"));
     cl.stop_factor = std::stof(part("safe-stop-factor", "1", "0.8"));  // thinned uncertain readings stand at this share of the distance read (the node's default: 0.8)
     cl.front_stops = part("safe-front-stops", "false", "true") == "true";   // a thinned point where the nearest continuation lies in front of the pixel's point (the node's default: true)
@@ -586,7 +594,7 @@ int main(int argc, char** argv) {
         const double tw = Now();
         const unsigned weak = covered_voxel > 0 ? cover.Weak(all.state, all.trust, black, &share) : 0;
         const double weak_ms = Now() - tw;
-        const F7Pipeline::Output o{all.q, cover.State(all.q, all.state, all.trust, black, weak), all.trust};
+        const F7Pipeline::Output o{all.q, cover.State(all.q, all.state, all.trust, black, weak, cl.sure_rule), all.trust};
         const double t2 = Now();
         xyz.clear();
         size_t n = 0;

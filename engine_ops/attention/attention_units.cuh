@@ -7,17 +7,17 @@ using namespace sf;
 #define DONE return static_cast<int>(cudaGetLastError())
 #if UNIT == 1
 int sfu_e1(int W1, const void* z0, const void* z1, void* out, int f0, int f1, float s0, float s1, const void* w, int P, cudaStream_t st) {
-#define E_(a, b) if (W1 == 64) k_e1<a, b, 64><<<P * 28, 256 / M1, 2 * kv_bytes(8, 4), st>>>(z0, z1, out, s0, s1, W(w), P); else k_e1<a, b, 32><<<P * 28, 128 / M1, 2 * kv_bytes(8, 2), st>>>(z0, z1, out, s0, s1, W(w), P)
+#define E_(a, b) if (W1 == 64) k_e1<a, b, 64><<<P * ROWS1, 256 / M1, 2 * kv_bytes(8, 4), st>>>(z0, z1, out, s0, s1, W(w), P); else k_e1<a, b, 32><<<P * ROWS1, 128 / M1, 2 * kv_bytes(8, 2), st>>>(z0, z1, out, s0, s1, W(w), P)
   FF(f0 * 2 + f1, E_) DONE;
 }
 #elif UNIT == 2
-template <int F, int W1, int W2> static void e2(const void* t1e, const void* z2, void* out, float s2, const uint4* w, int P, cudaStream_t st) { k_e2<F, W1, W2><<<P * 14, 4 * W2, 2 * kv_bytes(16, W2 / 16), st>>>(t1e, z2, out, s2, w, P); }
+template <int F, int W1, int W2> static void e2(const void* t1e, const void* z2, void* out, float s2, const uint4* w, int P, cudaStream_t st) { k_e2<F, W1, W2><<<P * ROWS2, 4 * W2, 2 * kv_bytes(16, W2 / 16), st>>>(t1e, z2, out, s2, w, P); }
 int sfu_e2(int W1, int W2, const void* t1e, const void* z2, void* out, int f2, float s2, const void* w, int P, cudaStream_t st) {
 #define E_(F) if (W2 == 32) e2<F, 64, 32>(t1e, z2, out, s2, W(w), P, st); else if (W1 == 32) e2<F, 32, 16>(t1e, z2, out, s2, W(w), P, st); else e2<F, 64, 16>(t1e, z2, out, s2, W(w), P, st)
   if (f2) { E_(I8); } else { E_(F16H); } DONE;
 }
 int sfu_d2(int W2, const void* t2e, const void* t3u, void* out, const void* w, int P, cudaStream_t st) {
-  if (W2 == 32) k_d2<16, 32><<<P * 14, 128, 2 * kv_bytes(16, 2), st>>>(t2e, t3u, out, W(w), P); else k_d2<8, 16><<<P * 14, 64, 2 * kv_bytes(16, 1), st>>>(t2e, t3u, out, W(w), P);
+  if (W2 == 32) k_d2<16, 32><<<P * ROWS2, 128, 2 * kv_bytes(16, 2), st>>>(t2e, t3u, out, W(w), P); else k_d2<8, 16><<<P * ROWS2, 64, 2 * kv_bytes(16, 1), st>>>(t2e, t3u, out, W(w), P);
   DONE;
 }
 #elif UNIT == 3
@@ -31,10 +31,10 @@ template <int W3> static int gi() { int r = cudaFuncSetAttribute(k_g1<W3, false>
 int sfu_g_init() { const int r = gi<16>(); return r ? r : gi<8>(); }
 #elif UNIT == 4
 int sfu_d1r(int W1, int W2, const void* t1e, const void* t2u, void* out, void* rng, float U, const void* w, int P, int* nr, cudaStream_t st) {
-  float* r = static_cast<float*>(rng); if (nr) *nr = P * 28 * (W1 == 32 ? 4 : 8) / M1;
-  if (W1 == 32) k_d1<16, 32><<<P * 28, 128 / M1, 2 * kv_bytes(8, 2), st>>>(t1e, t2u, out, W(w), P, r, U);
-  else if (W2 == 32) k_d1<32, 64><<<P * 28, 256 / M1, 2 * kv_bytes(8, 4), st>>>(t1e, t2u, out, W(w), P, r, U);
-  else k_d1<16, 64><<<P * 28, 256 / M1, 2 * kv_bytes(8, 4), st>>>(t1e, t2u, out, W(w), P, r, U);
+  float* r = static_cast<float*>(rng); if (nr) *nr = P * ROWS1 * (W1 == 32 ? 4 : 8) / M1;
+  if (W1 == 32) k_d1<16, 32><<<P * ROWS1, 128 / M1, 2 * kv_bytes(8, 2), st>>>(t1e, t2u, out, W(w), P, r, U);
+  else if (W2 == 32) k_d1<32, 64><<<P * ROWS1, 256 / M1, 2 * kv_bytes(8, 4), st>>>(t1e, t2u, out, W(w), P, r, U);
+  else k_d1<16, 64><<<P * ROWS1, 256 / M1, 2 * kv_bytes(8, 4), st>>>(t1e, t2u, out, W(w), P, r, U);
   DONE;
 }
 int sfu_d1(int W1, int W2, const void* t1e, const void* t2u, void* out, const void* w, int P, cudaStream_t st) { return sfu_d1r(W1, W2, t1e, t2u, out, nullptr, 1.f, w, P, nullptr, st); }

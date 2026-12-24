@@ -1,4 +1,4 @@
-// Launches of the residual blocks with 64 channels (tail_pyramid_block.cuh), levels 0 (56 x 128) and 1 (28 x 64) of the feature pyramid
+// Launches of the residual blocks with 64 channels (tail_pyramid_block.cuh), levels 0 (ROWS0 x 128) and 1 (ROWS1 x 64) of the feature pyramid
 #include "tail_pyramid_block.cuh"
 #include "tail.h"
 using namespace sa;
@@ -21,9 +21,9 @@ template <int H, int W> int run_(const void* x, void* y, void* yp, int fx, int f
   return static_cast<int>(cudaGetLastError());
 }
 }  // namespace
-int st_rb_init() { const int e = init_<56, 128>(); return e ? e : init_<28, 64>(); }
+int st_rb_init() { const int e = init_<ROWS0, 128>(); return e ? e : init_<ROWS1, 64>(); }
 int st_rb_weight_bytes() { return (RB0::END + RB1::END) * 512; }
-size_t st_rb_workspace_bytes(int N, int H) { return static_cast<size_t>(N) * H * (H == 56 ? 128 : 64) * 192 + 512; }
+size_t st_rb_workspace_bytes(int N, int H) { return static_cast<size_t>(N) * H * (H == ROWS0 ? 128 : 64) * 192 + 512; }
 extern "C" int st_rb(const void* x, void* y, void* yp, int fx, int fy, int fp, float s, float so, float sp, const void* wt, void* ws, int N, int H, int sms, cudaStream_t st) {
-  return H == 56 ? run_<56, 128>(x, y, yp, fx, fy, fp, s, so, sp, static_cast<const uint4*>(wt), static_cast<char*>(ws), N, sms, st) : run_<28, 64>(x, y, yp, fx, fy, fp, s, so, sp, static_cast<const uint4*>(wt), static_cast<char*>(ws), N, sms, st);
+  return H == ROWS0 ? run_<ROWS0, 128>(x, y, yp, fx, fy, fp, s, so, sp, static_cast<const uint4*>(wt), static_cast<char*>(ws), N, sms, st) : run_<ROWS1, 64>(x, y, yp, fx, fy, fp, s, so, sp, static_cast<const uint4*>(wt), static_cast<char*>(ws), N, sms, st);
 }

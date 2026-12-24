@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """Build a TensorRT engine of the depth network on THIS machine (engines are specific to the GPU model and the TensorRT version).
 
-    python3 scripts/build_engine.py                 # the default configuration: network f8 at twice the column rate,
+    python3 scripts/build_engine.py                 # this script's default: network f8 at twice the column rate (it takes over where f10 or f9 cannot run),
                                                     # models/f8_b224_s2d_c20.onnx -> models/f8_b224_s2d_c20.plan (depth modes f7, refine)
     python3 scripts/build_engine.py --columns 1     # f8 at the standard column rate: models/f8_b224_s2d.onnx -> models/f8_b224_s2d.plan
     python3 scripts/build_engine.py --scope t6s     # -> models/f8_b224_s2d_t6s.plan (depth mode refine4, standard column rate)
     python3 scripts/build_engine.py --network f7 [--scope t6s]     # the first network: models/f7_b224_s2d.onnx -> models/f7_b224_s2d[_t6s].plan
     python3 scripts/build_engine.py --precision fp16 --force
-    python3 scripts/build_engine.py --network f9    # network f9, the FAST engine (docs/engines.md; --fast is another name for it):
+    python3 scripts/build_engine.py --network f9    # network f9, a FAST engine (docs/engines.md; --fast is another name for it):
                                                     # models/f9_b224_s2d_c20_ops.onnx -> models/f9_b224_s2d_c20_ops.plan
+    python3 scripts/build_engine.py --network f10   # network f10, the other fast engine: the same with f10_ in place of f9_
 
---network f9: the network at twice the column rate with parts of it replaced by the package's own CUDA kernels (TensorRT plugins in
+--network f9, f10: a network at twice the column rate with parts of it replaced by the package's own CUDA kernels (TensorRT plugins in
   libdepth_engine_ops.so: BUILD THE PACKAGE FIRST; the script looks for the library next to itself and in the workspace's build and install
   folders, or takes it from --ops-lib or the environment variable DEPTH_ENGINE_OPS). The graph, its INT8 ranges and its lists of FP16 layers are the files
-  models/f9_b224_s2d_c20_ops.*; the engine and the library must have the same kernel version (engine_ops/ops_version.h), else the engine is refused.
+  models/f9_b224_s2d_c20_ops.* (f10_...); the engine and the library must have the same kernel version (engine_ops/ops_version.h), else the engine is refused.
 --precision mixed (default): the deployed recipe for the Jetson Orin NX. The stem and the transformer run in FP16 (with --scope t6s, the engine
   of depth mode refine4, they may use INT8 too); the feature pyramid, fusion,
   context, initial-disparity, refiner and head layers may run in INT8 with the calibration ranges shipped in models/f7_b224_s2d.calib.cache
@@ -37,7 +38,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS = os.path.join(os.path.dirname(HERE), 'models')
 NAME = 'f7_b224_s2d'
-FAST = 'f9_b224_s2d_c20_ops'                               # network f9 = the fast engine (round 37): its files, models/<FAST>.*
+FASTS = {'f10': 'f10_b224_s2d_c20_ops', 'f9': 'f9_b224_s2d_c20_ops'}      # the networks that run on a fast engine (rounds 37 and 39): their files, models/<FAST>.*
+FAST = FASTS['f9']                                         # the one at work (main(), download_models.py)
 OPS_LIB = 'libdepth_engine_ops.so'
 GROUPS = ('cnn_backbone', 'feat_pyramid', 'transformer', 'feat_fusion_layer', 'ctx_feat', 'disp_init', 'refiner', 'up_head')
 # groups whose layers may run in INT8 (mixed precision), per engine scope: "default" = the engine of the f7 / refine modes (stem and
@@ -52,11 +54,11 @@ SHIPPED_FILE = {'default': NAME + '.orin_trt10.3.plan', 't6s': NAME + '_t6s.orin
 ONNX_MD5 = '2358b2aa2750a3b30694cee436c57e1f'
 # Round 35: two sets of weights of the same architecture (launch argument / ROS parameter `network`). NAME, ENGINE_FILE, SHIPPED_FILE
 # and ONNX_MD5 above are those of "f7". The pinned-layer lists are the same for both; the timing cache is shared (same layers). These are the standard engines;
-# network f9 is not in this list: it exists as the fast engine only, and models/<FAST>.json holds the checksums of its files.
+# networks f9 and f10 are not in this list: they exist as fast engines only, and models/<FAST>.json holds the checksums of their files.
 NETWORKS = {'f7': dict(name=NAME, md5=ONNX_MD5, what='F7 (trained with synthetic pictures only)'),
             'f8': dict(name='f8_b224_s2d', md5='a1e0272c9418eb4ba12023107ec3c13c', md5_c20='383a5771f0095c56fbf0ea2e27e2b213',
                        what='F8 = the F7 architecture trained with real pictures too; the default network')}
-DEFAULT_NET = 'f8'                                   # the launch files' default (network:=f8) since 2026-12-21
+DEFAULT_NET = 'f8'                                   # the network that takes over where f10 or f9 cannot run (the launch files' default until 2026-12-24; since then it is f10)
 # Round 36, --columns: the same network at twice the column rate (models/<name>_c20.onnx: input_lr [8,48,112,256], outputs [4,...]
 # on 128 columns); the node's columns setting 2 (the default with network f8) loads models/<name>_c20.plan. Same calibration ranges
 # and FP16 list (the layers are the same, only wider). The file of f8 carries weights trained for that view (round 36); f7 has
@@ -188,7 +190,7 @@ def graph_ops_version(onnx):
     """the kernel version the custom nodes of a graph ask for (plugin_version); read from the file's text, no onnx module needed"""
     import re
     blob = open(onnx, 'rb').read()
-    return sorted(set(m.decode() for m in re.findall(rb'plugin_version[^A-Za-z0-9]{1,6}(r[0-9]+-[0-9a-f]{8})', blob)))
+    return sorted(set(m.decode() for m in re.findall(rb'plugin_version[^A-Za-z0-9]{1,6}(r[0-9]+-[0-9a-f]{3,8})', blob)))
 
 
 def ltype(layer):
@@ -565,7 +567,7 @@ def build(onnx, out, precision='mixed', timing_cache=None, force=False, verbose=
                         for i in range(eng.num_io_tensors)})
     except Exception as ex:  # noqa: BLE001
         info['inspect_error'] = repr(ex)[:200]
-    info.update(scope=scope, network='f9' if fast is not None else net)
+    info.update(scope=scope, network=fast['network'] if fast is not None else net)
     info.update(seconds=round(time.time() - t_start), megabytes=round(len(plan) / 2**20, 1), built=time.strftime('%Y-%m-%d %H:%M:%S'))
     info['md5'] = hashlib.md5(plan).hexdigest()          # the node compares the engine with it at every start
     write_json(out + '.json', info)
@@ -585,24 +587,25 @@ def attempt(args):
 
 
 def main(argv=None):
+    global FAST
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--network', choices=tuple(NETWORKS) + ('f9',), default=None,
-                    help='which network: f8 (trained with real pictures too; the default), f7 (synthetic pictures only) or f9 (the newest, the fast engine: needs libdepth_engine_ops.so, i.e. the built package)')
+    ap.add_argument('--network', choices=tuple(NETWORKS) + tuple(FASTS), default=None,
+                    help='which network: f8 (trained with real pictures too; the default of this script), f7 (synthetic pictures only), f9 or f10 (the newest ones, the fast engines: they need libdepth_engine_ops.so, i.e. the built package)')
     ap.add_argument('--onnx', default='', help='default: models/<network name>.onnx')
     ap.add_argument('--scope', choices=tuple(INT8_SCOPES), default='default', help='INT8 scope: default (f7 / refine) or t6s (refine4)')
     ap.add_argument('--columns', type=float, choices=(1.0, 1.5, 2.0), default=None,
                     help='the column rate of the engine (the node\'s columns setting): 2 = models/<network name>_c20.onnx -> models/<engine name>_c20.plan. '
                          'Default: 2 for network f8 with --scope default, else 1 (f7 has no weights for finer columns; refinement 4 runs at 1)')
     ap.add_argument('--out', default='', help='default: the engine file of the network, scope and column rate in models/ (f8: f8_b224_s2d_c20.plan)')
-    ap.add_argument('--precision', choices=('mixed', 'fp16'), default='mixed', help='for f8 and f7 (network f9 has one form only, with 8-bit numbers)')
+    ap.add_argument('--precision', choices=('mixed', 'fp16'), default='mixed', help='for f8 and f7 (networks f9 and f10 have one form only, with 8-bit numbers)')
     ap.add_argument('--timing-cache', default=os.path.join(MODELS, NAME + '.timing.cache'), help="'' = none")
     ap.add_argument('--fast', action='store_true', help='the same as --network f9')
     ap.add_argument('--second-look', action='store_true', help='with network f9: the engine for five pairs per run, for the node parameter second_look (docs/how_it_works.md)')
-    ap.add_argument('--ops-lib', default='', help='with network f9: the kernel library (default: found as described above)')
-    ap.add_argument('--calib', default='', help='the INT8 ranges (default: models/' + FAST + '.calib.cache with network f9, else the ones of the network)')
-    ap.add_argument('--fp16-list', default='', help='with network f9: the layers kept in FP16 (default: models/' + FAST + '.fp16_layers.txt)')
-    ap.add_argument('--float-out-list', default='', help='with network f9: the INT8 layers with a floating-point output (default: models/' + FAST + '.float_out_layers.txt)')
-    ap.add_argument('--stem', default='', help='with network f9: the weights of the stem kernels, only checked here (default: models/' + FAST + '.stm)')
+    ap.add_argument('--ops-lib', default='', help='with networks f9 and f10: the kernel library (default: found as described above)')
+    ap.add_argument('--calib', default='', help='the INT8 ranges (default: models/<f9 | f10>_b224_s2d_c20_ops.calib.cache with networks f9 and f10, else the ones of the network)')
+    ap.add_argument('--fp16-list', default='', help='with networks f9 and f10: the layers kept in FP16 (default: models/..._ops.fp16_layers.txt)')
+    ap.add_argument('--float-out-list', default='', help='with networks f9 and f10: the INT8 layers with a floating-point output (default: models/..._ops.float_out_layers.txt)')
+    ap.add_argument('--stem', default='', help='with networks f9 and f10: the weights of the stem kernels, only checked here (default: models/..._ops.stm)')
     ap.add_argument('--force', action='store_true', help='rebuild even if the engine exists')
     ap.add_argument('--verbose', action='store_true')
     ap.add_argument('--extra-fp16', default='', help='comma-separated layer names to keep in FP16 in addition (mixed precision)')
@@ -610,19 +613,23 @@ def main(argv=None):
                     help='build attempts, each in a new process (default: 3 in mixed precision with a timing cache, else one; 1 = build in this process). '
                          'TensorRT can crash late in a first mixed build of new tensor shapes; the failed attempt leaves its timing cache and the next one finishes')
     a = ap.parse_args(argv)
-    if (a.fast or a.network == 'f9') and a.precision != 'mixed':
-        print(f'note: network f9 has one form only, with 8-bit numbers: --precision {a.precision} is not used for it')
+    if a.fast and a.network not in (None, 'f9'):
+        ap.error(f'--fast is another name for --network f9, not for {a.network}')
+    which = a.network if a.network in FASTS else 'f9' if a.fast else None
+    if which and a.precision != 'mixed':
+        print(f'note: network {which} has one form only, with 8-bit numbers: --precision {a.precision} is not used for it')
         a.precision = 'mixed'
     own_process = a.attempts != 1
     if a.attempts == 0:
         a.attempts = 3 if (a.precision == 'mixed' and a.timing_cache) else 1
-    if a.fast and a.network not in (None, 'f9'):
-        ap.error(f'--fast is another name for --network f9, not for {a.network}')
-    a.fast = a.fast or a.network == 'f9'
-    a.network = DEFAULT_NET if a.network in (None, 'f9') else a.network
+    a.fast = which is not None
+    a.network = DEFAULT_NET if a.network is None or a.fast else a.network
     if a.fast:
+        FAST = FASTS[which]
         if a.scope != 'default' or a.columns not in (None, 2.0):
-            ap.error('network f9 exists for columns 2 and the modes f7 and refine only')
+            ap.error(f'network {which} exists for columns 2 and the modes f7 and refine only')
+        if a.second_look and which != 'f9':
+            ap.error('--second-look goes with --network f9')
         a.columns = 2.0
         a.scope = 't6s'                                  # (its INT8 layers may be anywhere in the network)
         a.onnx = a.onnx or os.path.join(MODELS, FAST + '.onnx')
@@ -655,7 +662,7 @@ def main(argv=None):
     if a.fast:
         own = lambda given, ext: given or os.path.join(MODELS, FAST + ext)
         fast = dict(calib=own(a.calib, '.calib.cache'), fp16_list=own(a.fp16_list, '.fp16_layers.txt'), float_out_list=own(a.float_out_list, '.float_out_layers.txt'), stem=own(a.stem, '.stm'),
-                    ops_lib=a.ops_lib, pairs=5 if a.second_look else 4)
+                    ops_lib=a.ops_lib, pairs=5 if a.second_look else 4, network=which)
     build(a.onnx, out, a.precision, a.timing_cache or None, a.force, a.verbose, [x for x in a.extra_fp16.split(',') if x], a.scope, a.network, a.columns, fast, a.calib)
 
 

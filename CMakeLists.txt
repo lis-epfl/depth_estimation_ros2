@@ -68,6 +68,7 @@ add_library(f7_depth STATIC
   src/fine_refine_lat.cu
   src/fine_refine256.cu
   src/direct_stages.cu
+  src/pair_align.cu
   src/stem_kernel.cu
   src/second_look.cu
   src/side_choice.cu
@@ -125,6 +126,13 @@ if(BUILD_POSE_WAIT_TEST)
   target_include_directories(pose_wait_test PRIVATE include)
 endif()
 
+# The cloud rule of network f10 on made-up windows (no ROS, no GPU): sure_or_safe_test
+option(BUILD_SURE_OR_SAFE_TEST "Build sure_or_safe_test" OFF)
+if(BUILD_SURE_OR_SAFE_TEST)
+  add_executable(sure_or_safe_test test/sure_or_safe_test.cpp)
+  target_include_directories(sure_or_safe_test PRIVATE include ${OpenCV_INCLUDE_DIRS})
+endif()
+
 add_executable(fake_cameras src/tools/fake_cameras.cpp)
 ament_target_dependencies(fake_cameras rclcpp sensor_msgs)
 target_link_libraries(fake_cameras ${OpenCV_LIBS})
@@ -136,6 +144,7 @@ install(PROGRAMS
   scripts/download_models.py
   scripts/build_engine.py
   scripts/make_body_masks.py
+  scripts/measure_body_turn.py
   scripts/export_refine.py
   scripts/export_protect.py
   scripts/export_side.py

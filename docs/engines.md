@@ -6,7 +6,8 @@ computer it builds engines, which takes several minutes to half an hour each, on
 
 | File in `models/` | Used for |
 |---|---|
-| `f8_b224_s2d_c20.plan` | network `f8`, the default: a standard engine at `columns` 2, modes `f7` and `refine`. It also takes over when `f9` cannot run |
+| `f8_b224_s2d_c20.plan` | network `f8`: a standard engine at `columns` 2, modes `f7` and `refine`. It takes over when `f10` or `f9` cannot run |
+| `f10_b224_s2d_c20_ops.plan` | network [`f10`](f10.md): a fast engine too, for pictures of 576 rows; its last stage has a file of its own (`.aln`) |
 | `f9_b224_s2d_c20_ops.plan` | network `f9`: **the fast engine**, at `columns` 2, modes `f7` and `refine` |
 | `f9_b224_s2d_c20_look_ops.plan` | `f9` with the option [`second_look`](how_it_works.md#the-second-look), off by default |
 | `f8_b224_s2d.plan`, `f7_b224_s2d.plan` | `columns:=1`; `network:=f7` |
@@ -16,6 +17,8 @@ Beside each engine lie the files it was built from: the network (`.onnx`), its n
 also the weights of its first layers (`.stm`) and the checksums (`.json`).
 
 ## The fast engine: network f9
+
+(`f10` runs on the same kernels, and all checks below hold for it too.)
 
 It computes the same network architecture with own CUDA kernels (`engine_ops/`, built with the package as `libdepth_engine_ops.so`), in 8-bit numbers throughout, and with a small extra stage that checks
 the result. Its weights were trained further with the 8-bit rounding in the loop. Where two of every four weights of a layer are zero, the kernels leave them out; the network file decides that, there is nothing to set. 26 such layers save 3.0 ms per set. One set takes 23.9 ms instead of 66.8 ms with `f8` on the standard engine. The two do not give the same
@@ -56,7 +59,7 @@ stay those of `f9` (cloud rule, body mask, covered cameras). Repair it before yo
 ## Building engines
 
 ```bash
-python3 scripts/build_engine.py --force                        # f8, the default settings
+python3 scripts/build_engine.py --force                        # f8 with its default settings
 python3 scripts/build_engine.py --columns 1 --force            # f8 for columns:=1;  --scope t6s for refine4;  --network f7
 python3 scripts/build_engine.py --network f9 --force           # f9; build the package first (its kernels are needed)
 python3 scripts/build_engine.py --network f9 --second-look     # f9 for the option second_look

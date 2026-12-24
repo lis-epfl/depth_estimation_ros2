@@ -1,6 +1,7 @@
 // Launches of single kernels (attention_units.cuh), used by attention_api.cpp.  P = N / 2 pairs; st = stream; sizes as in attention_kernels.h
 #pragma once
 #include <cuda_runtime.h>
+#include "../rows.h"
 int sfu_e1(int W1, const void* z0, const void* z1, void* out, int f0, int f1, float s0, float s1, const void* w, int P, cudaStream_t st);
 int sfu_e2(int W1, int W2, const void* t1e, const void* z2, void* out, int f2, float s2, const void* w, int P, cudaStream_t st);
 int sfu_d2(int W2, const void* t2e, const void* t3u, void* out, const void* w, int P, cudaStream_t st);

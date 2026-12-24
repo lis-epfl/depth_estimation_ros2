@@ -231,6 +231,185 @@ __global__ void __launch_bounds__(256) ds_head_kernel(int h, int w, const void* 
   if (bad && !sound) bad[(n * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x] = 1;
 }
 
+// The same step for a network with TWO VALUES PER CELL (C = 144 channels of logits, 160 with a trust for every output pixel, 176 with the comparison of the pictures, whose result `moves` is applied first: pair_align.h; tail_plugin.cpp): every sub-pixel chooses among the answers of its 2 x 2 cells and their other
+// hypotheses. Values within 10 % + 1/2 px of each other belong to one SURFACE (fading out at twice that); given out is the surface with the largest share, blended within itself. two [n][4][h][w]: the disparity in front of the verification stage, the other hypothesis of the matching, its weight, the answer
+// (all in cells). The other hypothesis is d1 + d2 - answer (what the verification stage did not take) where the matching has a second one, else d1; plus a small correction of the network.
+// safe > 0: every pixel has a SAFE VALUE, up to which its ray is free with probability 1 - safe: 1 + safe value = (1 + n0) x exp(z), n0 = the nearest surface at which the shares, summed up from the near side, reach `safe`,
+// z = what the network has learned to add (channels 131 + 4 level .. + 3: four values per cell, 2 x 2 output pixels each; quantile loss on exact distances; level 0 / 1 / 2: safe = 5 / 10 / 25 %, -1: nothing learned, z = 0).
+// SURE is a pixel whose trust (visibility x confidence) reaches tmin and whose way is free: its safe value is not nearer than its reading (kWayRel, kWayAbs). The trust of every other pixel is replaced by
+// Code(fair or not, its disparity / the disparity of the nearest safe value) of the columns (ds_rows: rows, ds_merge: looks) that it stands for (a reading more than 1 / kFar times as far as that
+// safe value, open sky above all, is given out at 1 / kFar times: the safe value must not get lost with it). The map's ray may end there whatever the pixel
+// shows; fair = its trust reaches at least `fair`: together with its neighbours it may mark an obstacle (sure_or_safe.hpp)
+constexpr float kStep = 0.345f, kFair = 0.346f, kFar = 0.02f;               // = sure_or_safe.hpp
+constexpr float kWayRel = 1.25f, kWayAbs = 0.5f;                            // the disparity of the safe value may exceed that of a sure reading by 1/4 (4/5 of the distance) + 1/2 px
+constexpr float kLevels[3] = {0.05f, 0.1f, 0.25f};
+__device__ __forceinline__ float Code(bool fair, float ratio) { return kStep * ((fair ? 1.f : 0.f) + fminf(fmaxf(ratio, kFar), 1.f)); }
+__device__ __forceinline__ float Ratio(float t) { return fminf(fmaxf((t > kFair ? t - kStep : t) * (1.f / kStep), kFar), 1.f); }
+
+template <int C>
+__global__ void __launch_bounds__(256) ds_head2_kernel(int h, int w, const __half* __restrict__ lg, const float* __restrict__ x3, const float* __restrict__ two, const float4* __restrict__ moves, int gate, float tmin, float safe, int level, float fair, float* __restrict__ disp, float* __restrict__ occ, float* __restrict__ conf, int* __restrict__ bad) {
+  const int j = blockIdx.x * blockDim.x + threadIdx.x, i = blockIdx.y * blockDim.y + threadIdx.y, n = blockIdx.z;
+  if (j >= w || i >= h) return;
+  const size_t hw = static_cast<size_t>(h) * w;
+  const float *X = x3 + static_cast<size_t>(n) * 3 * hw, *Y = two + static_cast<size_t>(n) * 4 * hw;
+  const __half* G = lg + static_cast<size_t>(n) * hw * C;
+  float V[2][3][3], O[2][3][3], K[2][3][3];                                 // disparity, visibility, confidence of both values of the 3 x 3 cells (replicated border)
+  float F[2][3][3];                                                         // additions to the logits of their shares
+#pragma unroll
+  for (int a = 0; a < 3; ++a)
+#pragma unroll
+    for (int b = 0; b < 3; ++b) {
+      const int jj = min(max(j + b - 1, 0), w - 1);
+      const size_t o = static_cast<size_t>(min(max(i + a - 1, 0), h - 1)) * w + jj;
+      V[0][a][b] = X[o]; O[0][a][b] = X[hw + o]; K[0][a][b] = X[2 * hw + o];
+      const uint2 u = *reinterpret_cast<const uint2*>(G + o * C + 128);
+      const float2 e = __half22float2(*reinterpret_cast<const __half2*>(&u.x)), f = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+      const float d1 = Y[o], base = Y[2 * hw + o] > 0.02f ? d1 + Y[hw + o] - Y[3 * hw + o] : d1, d = fmaxf(base + 0.1f * f.x, 0.f);
+      V[1][a][b] = 4.f * d; O[1][a][b] = static_cast<float>(jj) >= d ? Rcp(1.f + Ex(-e.y)) : 0.f; K[1][a][b] = Rcp(1.f + Ex(-e.x));
+      if (C == 176) {
+#pragma unroll
+        for (int v = 0; v < 2; ++v) {
+          const float4 t = moves[(static_cast<size_t>(n) * 2 + v) * hw + o];
+          const float q = K[v][a][b] * t.y;
+          V[v][a][b] = fmaxf(V[v][a][b] + t.x, 0.f); K[v][a][b] = q / fmaxf(q + 1.f - K[v][a][b], 1e-6f); F[v][a][b] = t.z;
+        }
+      }
+    }
+  float T[4][4];                                                            // what the odds of each pixel's confidence are multiplied with
+  if (C >= 160) {
+    const uint4* q = reinterpret_cast<const uint4*>(G + (static_cast<size_t>(i) * w + j) * C + 144);
+    const uint4 z[2] = {q[0], q[1]};
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+      const uint32_t v[2] = {a & 1 ? z[a >> 1].z : z[a >> 1].x, a & 1 ? z[a >> 1].w : z[a >> 1].y};
+#pragma unroll
+      for (int b = 0; b < 2; ++b) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&v[b]));
+        T[a][2 * b] = Ex(fminf(fmaxf(f.x, -10.f), 10.f)); T[a][2 * b + 1] = Ex(fminf(fmaxf(f.y, -10.f), 10.f));
+      }
+    }
+  }
+  float way[4] = {1.f, 1.f, 1.f, 1.f};                                      // exp(z)
+  if (level >= 0)
+#pragma unroll
+    for (int k = 0; k < 4; ++k) way[k] = Ex(fminf(fmaxf(__half2float(G[(static_cast<size_t>(i) * w + j) * C + 131 + 4 * level + k]), -4.f), 4.f));
+  uint4 P[16];                                                              // the logits, two per word
+#pragma unroll
+  for (int c = 0; c < 16; ++c) P[c] = reinterpret_cast<const uint4*>(G + (static_cast<size_t>(i) * w + j) * C)[c];
+  bool sound = true;
+#pragma unroll
+  for (int a = 0; a < 4; ++a) {
+    float pd[2], po[2], pc[2];
+#pragma unroll
+    for (int x = 0; x < 2; ++x) {
+      float sd[2], so[2], sc[2], sn[2] = {0.f, 0.f};                        // sn: the safe values of the two columns
+#pragma unroll
+      for (int e2 = 0; e2 < 2; ++e2) {
+        const int b = 2 * x + e2, qa = a >> 1, ra = a & 1, qb = b >> 1, rb = b & 1, r = 2 * ra + rb;
+        float e[8], m = -1e30f, se = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {                                       // k = 4 value + cell: channel 64 value + 16 cell + 4 r + 2 qa + qb
+          const uint4& q = P[2 * k + (r >> 1)];
+          const uint32_t v = (r & 1) ? (qa ? q.w : q.z) : (qa ? q.y : q.x);
+          const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&v));
+          e[k] = qb ? f.y : f.x;
+          if (C == 176) e[k] += F[k >> 2][qa + ((k >> 1) & 1)][qb + (k & 1)];
+          m = fmaxf(m, e[k]);
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { e[k] = Ex(e[k] - m); se += e[k]; }
+        float v[8], dmax = -1e4f, dmin = 1e4f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { v[k] = V[k >> 2][qa + ((k >> 1) & 1)][qb + (k & 1)]; dmax = fmaxf(dmax, v[k]); dmin = fminf(dmin, v[k]); }
+        float all[8];                                                       // the shares before the choice of a surface
+        const float least = safe * se;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) all[k] = e[k];
+        if (gate && dmax - dmin > 0.1f * dmin + 0.5f) {                     // (else all eight belong together)
+          float best = -1.f, vb = 0.f;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            const float g = Rcp(0.1f * v[k] + 0.5f);
+            float mass = 0.f;
+#pragma unroll
+            for (int q = 0; q < 8; ++q) mass += e[q] * __saturatef(2.f - fabsf(v[q] - v[k]) * g);
+            if (mass > best) { best = mass; vb = v[k]; }
+          }
+          const float g = Rcp(0.1f * vb + 0.5f);
+          se = 0.f;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) { e[k] *= __saturatef(2.f - fabsf(v[k] - vb) * g); se += e[k]; }
+        }
+        const float rs = Rcp(se);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) e[k] *= rs;
+        float s0 = 0.f, s1 = 0.f, s2 = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const int A = qa + ((k >> 1) & 1), B = qb + (k & 1);
+          s0 += e[k] * V[k >> 2][A][B]; s1 += e[k] * O[k >> 2][A][B]; s2 += e[k] * K[k >> 2][A][B];
+        }
+        if (C >= 160) { const float q = s2 * T[a][b]; s2 = q / fmaxf(q + 1.f - s2, 1e-6f); }
+        if (safe > 0.f) {
+          float n0 = s0;                                                    // (all eight belong together: the blend of all)
+          if (dmax - dmin > 0.1f * dmin + 0.5f) {
+          n0 = -1.f;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            float sum = 0.f;
+#pragma unroll
+            for (int q = 0; q < 8; ++q) sum += v[q] >= v[k] ? all[q] : 0.f;
+            if (sum >= least) n0 = fmaxf(n0, v[k]);
+          }
+          const float g = Rcp(0.1f * n0 + 0.5f);
+          float mass = 0.f, mean = 0.f;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) { const float t = all[k] * __saturatef(2.f - fabsf(v[k] - n0) * g); mass += t; mean += t * v[k]; }
+          n0 = mean * Rcp(mass);
+          }
+          sn[e2] = fmaxf((1.f + fmaxf(n0, 0.f)) * way[2 * (a >> 1) + x] - 1.f, 0.f);
+        }
+        sd[e2] = s0; so[e2] = s1; sc[e2] = s2;
+      }
+      sound = sound && fabsf(sd[0]) + fabsf(so[0]) + fabsf(sc[0]) < 1e6f && fabsf(sd[1]) + fabsf(so[1]) + fabsf(sc[1]) < 1e6f;
+      const float t0 = so[0] * sc[0], t1 = so[1] * sc[1];
+      const bool sure0 = t0 >= tmin && (!(safe > 0.f) || sn[0] <= kWayRel * sd[0] + kWayAbs), sure1 = t1 >= tmin && (!(safe > 0.f) || sn[1] <= kWayRel * sd[1] + kWayAbs);
+      const float k0 = sure0 ? 1000.f + sd[0] : t0, k1 = sure1 ? 1000.f + sd[1] : t1;
+      const bool a0 = k0 > -1.f, second = a0 ? k1 > k0 : k1 > -1.f;         // (as in ds_head_kernel)
+      pd[x] = second ? sd[1] * .5f : a0 ? sd[0] * .5f : 0.f; po[x] = second ? so[1] : a0 ? so[0] : 0.f; pc[x] = second ? sc[1] : a0 ? sc[0] : 0.f;
+      if (!(fabsf(pd[x]) + fabsf(po[x]) + fabsf(pc[x]) < 1e6f)) pd[x] = po[x] = pc[x] = 0.f;
+      else if (safe > 0.f && !(second ? sure1 : sure0)) {                  // (neither is sure)
+        const float near = fmaxf(sn[0], sn[1]);
+        pd[x] = fmaxf(pd[x], 0.5f * kFar * near); pc[x] = Code(po[x] * pc[x] >= fair, 2.f * pd[x] / fmaxf(near, 1e-3f)); po[x] = 1.f;
+      }
+    }
+    const size_t o = (static_cast<size_t>(n) * 4 * h + 4 * i + a) * 2 * w + 2 * j;
+    *reinterpret_cast<float2*>(disp + o) = make_float2(pd[0], pd[1]);
+    *reinterpret_cast<float2*>(occ + o) = make_float2(po[0], po[1]);
+    *reinterpret_cast<float2*>(conf + o) = make_float2(pc[0], pc[1]);
+  }
+  if (bad && !sound) bad[(n * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x] = 1;
+}
+
+// The rows of a finer network grid -> the pipeline's: input row i belongs to output row floor((2 i + 1) h_out / (2 h_in))
+// (coded: the trust of the uncertain ones carries their safe values, ds_head2 with safe > 0: the nearest of them stays)
+__global__ void ds_rows_kernel(const float* __restrict__ d, const float* __restrict__ o, const float* __restrict__ c, int hi, int ho, int w, float tmin, int coded,
+                               float* __restrict__ disp, float* __restrict__ occ, float* __restrict__ conf) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y, n = blockIdx.z;
+  if (x >= w || y >= ho) return;
+  const int i0 = (2 * y * hi + ho - 1) / (2 * ho), i1 = (2 * (y + 1) * hi + ho - 1) / (2 * ho);
+  float best = -1.f, a[3] = {0.f, 0.f, 0.f}, sn = 0.f;
+  for (int i = i0; i < i1; ++i) {
+    const size_t k = (static_cast<size_t>(n) * hi + i) * w + x;
+    const float t = o[k] * c[k], key = t >= tmin ? 1000.f + d[k] : t;
+    if (key > best) { best = key; a[0] = d[k]; a[1] = o[k]; a[2] = c[k]; }
+    if (coded && t < tmin) sn = fmaxf(sn, d[k] / Ratio(t));
+  }
+  if (coded && best > 0.f && best < tmin) { a[0] = fmaxf(a[0], kFar * sn); a[1] = 1.f; a[2] = Code(best > kFair, a[0] / fmaxf(sn, 1e-3f)); }
+  const size_t k = (static_cast<size_t>(n) * ho + y) * w + x;
+  disp[k] = a[0]; occ[k] = a[1]; conf[k] = a[2];
+}
+
 // ---------------------------------------------------------------------------------------------------------- merge --
 struct PairGeo { int cam[2]; float b; float daz; float E[2][9]; float e[9]; };   // = sph_fused.cu SphPairGeo / SphGeo (a change there has to be made here too)
 struct Geo { PairGeo pg[4]; int nrun[4]; int runs[4][8]; };
@@ -281,7 +460,7 @@ __global__ void ds_fill_kernel(int H, int WIN, int R, uint8_t* st) {
 
 __global__ void __launch_bounds__(256) ds_merge_kernel(ds_sph_view c, const uint16_t* __restrict__ tab, const uint8_t* __restrict__ st, const float* __restrict__ disp,
                                                        const float* __restrict__ dr, const uint8_t* __restrict__ wr, const float* __restrict__ occ,
-                                                       const float* __restrict__ conf, float* __restrict__ q, float* __restrict__ tr) {
+                                                       const float* __restrict__ conf, int coded, float* __restrict__ q, float* __restrict__ tr) {
   __shared__ float sE[2][4];                                                // per run: E row 0 (sin phi of the ray), the baseline
   __shared__ int sR[2];                                                     // per run: 2 p + role, -1 = none
   const int col = blockIdx.x * 32 + threadIdx.x, r = blockIdx.y * 8 + threadIdx.y, k = blockIdx.z, tid = threadIdx.y * 32 + threadIdx.x;
@@ -342,8 +521,18 @@ __global__ void __launch_bounds__(256) ds_merge_kernel(ds_sph_view c, const uint
     const bool first = wc[0] >= wc[1];
     qq = first ? qc[0] : qc[1]; tt = first ? tc[0] : tc[1];
   }
+  if (coded) {                                                              // the trust of uncertain looks carries their safe values (ds_head2): a trusted look wins over an uncertain one, the nearest safe value of two uncertain ones stays
+    const bool a = in[0] && tc[0] >= 0.7f, b = in[1] && tc[1] >= 0.7f;
+    if (a != b) { qq = a ? qc[0] : qc[1]; tt = a ? tc[0] : tc[1]; }
+    else if (!a) {
+      const float n0 = in[0] && tc[0] > 0.f ? qc[0] / Ratio(tc[0]) : 0.f, n1 = in[1] && tc[1] > 0.f ? qc[1] / Ratio(tc[1]) : 0.f, near = fmaxf(n0, n1);
+      qq = fmaxf(qq, kFar * near);
+      tt = near > 0.f ? Code((n0 > 0.f && tc[0] > kFair) || (n1 > 0.f && tc[1] > kFair), qq / near) : qq == 0.f ? fmaxf(tc[0], tc[1]) : 0.f;   // (nothing up to infinity: a measurement as well, not a missing number, F7Pipeline::Count)
+    }
+  }
+  if (coded && s > 1 && tt > 0.f && tt < 0.7f) qq /= Ratio(tt);             // a filled pixel carries no trust: of an uncertain one it gets the safe value
   q[o] = qq;
-  tr[o] = s > 1 ? 0.f : tt;                                                 // a filled pixel carries no trust
+  tr[o] = s > 1 ? 0.f : tt;
 }
 }  // namespace
 
@@ -398,6 +587,14 @@ int ds_sample(const void* ctl, const void* mask, const unsigned long long tex[4]
 
 int ds_head_blocks(int h, int w) { return ((w + 31) / 32) * ((h + 7) / 8); }
 
+int ds_rows(const void* d_in, const void* o_in, const void* c_in, int n, int h_in, int h_out, int w, float trust_min, int coded, void* disp, void* occ, void* conf, void* stream) {
+  if (!d_in || !o_in || !c_in || !disp || !occ || !conf) return Fail("ds_rows: null argument");
+  if (h_out < 1 || h_in < h_out || h_in > 2 * h_out) return Fail("ds_rows: the network's grid must have between one and two rows per output row");
+  ds_rows_kernel<<<dim3((w + 31) / 32, (h_out + 7) / 8, n), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const float*>(d_in), static_cast<const float*>(o_in), static_cast<const float*>(c_in), h_in, h_out, w, trust_min, coded, static_cast<float*>(disp), static_cast<float*>(occ), static_cast<float*>(conf));
+  return Status("ds_rows_kernel");
+}
+
 int ds_head(const void* lg, int fmt, const void* x3, int n, int h, int w, float ratio, float diff, float live, int gate, float trust_min, void* disp, void* occ,
             void* conf, void* bad, void* stream) {
   if (!lg || !x3 || !disp || !occ || !conf) return Fail("ds_head: null argument");
@@ -406,6 +603,18 @@ int ds_head(const void* lg, int fmt, const void* x3, int n, int h, int w, float 
   if (fmt == 1) ds_head_kernel<1><<<grd, blk, 0, st>>>(h, w, lg, static_cast<const float*>(x3), ratio, diff, live, gate, trust_min, static_cast<float*>(disp), static_cast<float*>(occ), static_cast<float*>(conf), static_cast<int*>(bad));
   else ds_head_kernel<0><<<grd, blk, 0, st>>>(h, w, lg, static_cast<const float*>(x3), ratio, diff, live, gate, trust_min, static_cast<float*>(disp), static_cast<float*>(occ), static_cast<float*>(conf), static_cast<int*>(bad));
   return Status("ds_head_kernel");
+}
+
+int ds_head2(const void* lg, int channels, const void* x3, const void* two, const void* moves, int n, int h, int w, int gate, float trust_min, float safe, float fair, void* disp, void* occ, void* conf, void* bad, void* stream) {
+  if (!lg || !x3 || !two || !disp || !occ || !conf) return Fail("ds_head2: null argument");
+  if (channels != 144 && channels != 160 && channels != 176) return Fail("ds_head2: the logits have 144, 160 or 176 channels");
+  if (channels == 176 && !moves) return Fail("ds_head2: this network needs the result of da_run");
+  int level = -1;
+  for (int k = 0; k < 3; ++k) if (fabsf(safe - kLevels[k]) < 1e-3f) level = k;
+  (channels == 176 ? ds_head2_kernel<176> : channels == 160 ? ds_head2_kernel<160> : ds_head2_kernel<144>)<<<dim3((w + 31) / 32, (h + 7) / 8, n), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+      h, w, static_cast<const __half*>(lg), static_cast<const float*>(x3), static_cast<const float*>(two), static_cast<const float4*>(moves), gate, trust_min, safe, level, fair, static_cast<float*>(disp), static_cast<float*>(occ),
+      static_cast<float*>(conf), static_cast<int*>(bad));
+  return Status("ds_head2_kernel");
 }
 
 int ds_merge_tables(void* hv, const void* vl, const void* vr, int fill_r, void* tab, void* state) {
@@ -420,14 +629,14 @@ int ds_merge_tables(void* hv, const void* vl, const void* vr, int fill_r, void* 
   return Status("ds_merge_tables");
 }
 
-int ds_merge(void* hv, const void* tab, const void* state, const void* disp, const void* dr, const void* wr, const void* occ, const void* conf, void* q, void* tr,
+int ds_merge(void* hv, const void* tab, const void* state, const void* disp, const void* dr, const void* wr, const void* occ, const void* conf, int coded, void* q, void* tr,
              void* stream) {
   ds_sph_view c;
   if (!tab || !state || !disp || !dr || !wr || !occ || !conf || !q || !tr || sph_view(hv, &c) != 0) return Fail("ds_merge: bad argument");
   const dim3 blk(32, 8), grd((c.WIN + 31) / 32, (c.H + 7) / 8, 4);
   ds_merge_kernel<<<grd, blk, 0, static_cast<cudaStream_t>(stream)>>>(c, static_cast<const uint16_t*>(tab), static_cast<const uint8_t*>(state), static_cast<const float*>(disp),
                                                                       static_cast<const float*>(dr), static_cast<const uint8_t*>(wr), static_cast<const float*>(occ),
-                                                                      static_cast<const float*>(conf), static_cast<float*>(q), static_cast<float*>(tr));
+                                                                      static_cast<const float*>(conf), coded, static_cast<float*>(q), static_cast<float*>(tr));
   return Status("ds_merge_kernel");
 }
 

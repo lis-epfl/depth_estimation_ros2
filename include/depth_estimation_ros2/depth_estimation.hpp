@@ -119,8 +119,10 @@ class DepthEstimation : public rclcpp::Node {
   double protect_threshold_ = 0.0;  // its probability threshold (<= 0: the file's default)
   std::string refine_model_;  // weights of the fine refinement stage of mode refine ("" or "auto" = its default file; without the stage: depth_mode f7)
   std::string depth_mode_;    // round 34: f7 | refine | refine4 (F7Pipeline::ApplyMode)
-  std::string network_;       // f7 | f8 | f9: which version of the network (F7Pipeline::EngineFileForMode, FastEngineFile)
-  bool f9_ = false;           // f9 was asked for, or its engine was given as engine_path: the defaults that belong to it (DeclareParameters())
+  std::string network_;       // f7 | f8 | f9 | f10: which version of the network (F7Pipeline::EngineFileForMode, FastEngineFile)
+  bool f9_ = false;           // f9 or f10 was asked for, or an engine of theirs was given as engine_path: the defaults that belong to them (DeclareParameters())
+  bool f10_ = false;          // ... and it is f10
+  std::string name_ = "f9";   // the name of the one that was asked for, for the log
   std::string fast_engine_;   // round 37: auto | true | false: the engine of f9, with the network's own kernels + the direct stages (docs/engines.md)
   std::string slow_reason_;   // ... why f8 runs although f9 was asked for ("" = as asked)
   bool second_look_ = false;     // the fast engine for five pairs per run (docs/how_it_works.md)
@@ -138,6 +140,7 @@ class DepthEstimation : public rclcpp::Node {
   double alarm_limit_ = 0, alarm_period_ = 1.0;
   std::string alarm_map_;
   CloudOptions cloud_opt_;
+  double safe_share_ = 0.1;   // f10: the probability that something stands in front of a stop (sure_or_safe.hpp)
   double covered_voxel_ = 0;           // voxel size [m] of the map builder; 0: pictures that show nothing are not looked for
   CoveredCamera covered_;
 
@@ -267,6 +270,7 @@ class DepthEstimation : public rclcpp::Node {
   // Watch(): is there a new cloud, and if not, what stands in its way. Times of a clock that nobody sets [ns], 0 = never
   std::array<std::atomic<int64_t>, 4> image_at_{};     // the last image of each camera
   std::atomic<int64_t> set_at_{0}, cloud_at_{0};       // the last complete set, the last cloud
+  std::atomic<int64_t> sets_since_{0};                 // since when complete sets come in without a break of half a second
   std::atomic<int64_t> gpu_since_{0}, send_since_{0};  // since when the GPU / the building and sending of the cloud works on one set; 0 = it does not
   int64_t start_at_ = 0, silent_since_ = 0;            // start of the node; the last cloud before a pause that has been reported
   std::string lost_why_;                               // why the last lost set gave no cloud (stat_mutex_) ...

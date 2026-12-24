@@ -28,6 +28,7 @@
 #include "depth_estimation_ros2/band_stop.h"
 #include "depth_estimation_ros2/direct_map.hpp"
 #include "depth_estimation_ros2/direct_stages.h"
+#include "depth_estimation_ros2/pair_align.h"
 #include "depth_estimation_ros2/engine_ops.hpp"
 #include "depth_estimation_ros2/fine_refine.h"
 #include "depth_estimation_ros2/fine_refine256.h"
@@ -251,16 +252,16 @@ struct GridCfg {
 int R8(double x) { return static_cast<int>(std::ceil(std::round(x * 1e6) / 1e6 / 8.0) * 8); }
 
 // The grid of the network at `scale` x 2.2 px/deg (1 = output grid, 2 = input grid), body-fixed view B224.
-GridCfg MakeGrid(int scale, double hx = 1.0, int grid_w = 0) {
+GridCfg MakeGrid(int scale, double hx = 1.0, int grid_w = 0, int grid_h = 0) {
   GridCfg g{};
   const double pxd = f7::kPxd * scale, rad = 180.0 / f7::kPi;
   g.pxr = pxd * rad;
   g.PH = R8(120 * pxd); g.PW = R8(208 * pxd);
   g.H = g.PH; g.WIN = g.PH;
   g.K = f7::kK * scale;
-  g.RW = (grid_w > 0 ? grid_w : f7::kGridW) * scale; g.RH = f7::kGridH * scale;
+  g.RW = (grid_w > 0 ? grid_w : f7::kGridW) * scale; g.RH = (grid_h > 0 ? grid_h : f7::kGridH) * scale;
   g.rpxr = g.pxr * hx;                                   // round 36: the columns may be finer than the rows and the windows
-  const double pxd_a = f7::kPxdRows * scale;
+  const double pxd_a = f7::kPxdRows * scale * (g.RH / static_cast<double>(f7::kGridH * scale));   // round 38: more rows over the same view
   g.rpxr_a = pxd_a * rad;
   g.RHF = static_cast<int>(std::lround(g.RH * pxd / pxd_a));
   g.rpxr_f = g.rpxr_a * g.RHF / g.RH;
@@ -375,6 +376,12 @@ bool HasInput(const nvinfer1::ICudaEngine& engine, const char* name) {
   }
   return false;
 }
+bool HasOutput(const nvinfer1::ICudaEngine& engine, const char* name) {
+  for (int i = 0; i < engine.getNbIOTensors(); ++i) {
+    if (std::strcmp(engine.getIOTensorName(i), name) == 0) return engine.getTensorIOMode(name) == nvinfer1::TensorIOMode::kOUTPUT;
+  }
+  return false;
+}
 }  // namespace
 
 struct F7Pipeline::Impl {
@@ -387,6 +394,7 @@ struct F7Pipeline::Impl {
   GridCfg g, gf;                 // output grid, fine (input) grid
   bool hxon = false;             // round 36: the network on finer columns (Options::hx / grid_w)
   GridCfg gx, gfx;               // ... its output grid and its input grid
+  bool tall = false;             // round 38: its pictures have more rows than the pipeline's (as the engine says)
   void* hx = nullptr;            // ... their kernel handles
   void* hfx = nullptr;
   void* h = nullptr;             // kernel handles
@@ -419,10 +427,13 @@ struct F7Pipeline::Impl {
   bool direct = false;
   int form = 48;                                    // channels of the engine's input (48 = twice the column rate, 24 = native columns)
   void* stem = nullptr;                             // the stem kernels (null: the engine holds the stem)
+  void* align = nullptr;                            // the comparison of both pictures inside the network's surfaces (null: a network without it)
   std::string stem_in, guide_in;                    // ... the engine's inputs they feed
   bool stem_half = false;                           // ... their output is fed as fp16 (an engine without INT8 at that input)
   bool guide_s8 = false;                            // ... the engine takes the guide as s8 C/32 (else fp16 HWC8)
   int logit_fmt = 0;                                // the engine's logits: 0 fp32 NCHW, 1 fp16 HWC8
+  bool two = false;                                 // the network gives two values per cell (ds_head2)
+  int n_logit = 64;                                 // channels of the network's shares
   GridCfg gd;                                       // the network's window on the pipeline's grid (224 x 256)
   void* hd = nullptr;                               // its kernel handle (warp, merge)
   void* ref256 = nullptr;                           // the refinement stage on that grid
@@ -471,6 +482,7 @@ struct F7Pipeline::Impl {
     for (auto& kv : tex) for (unsigned long long t : kv.second) ds_free_texture(t);
     if (hd) sph_destroy(hd);
     if (stem) sk_destroy(stem);
+    if (align) da_layer_free(align);
     if (ref256) frf256_destroy(ref256);
     if (h) sph_destroy(h);
     if (hf) sph_destroy(hf);
@@ -513,7 +525,7 @@ F7Pipeline::F7Pipeline(const Options& opt, const RigCalib& rig) : impl_(new Impl
   Check(cudaMalloc(&probe, 1 << 20), "the GPU cannot be used");
   cudaFree(probe);
   bool checked = false;
-  const std::vector<char> blob = ReadModel(opt.engine_path, "cannot open the TensorRT engine " + opt.engine_path + " (run python3 scripts/download_models.py, or build it with python3 scripts/build_engine.py" + (opt.engine_ops ? " --network f9)" : ")"), &checked);
+  const std::vector<char> blob = ReadModel(opt.engine_path, "cannot open the TensorRT engine " + opt.engine_path + " (run python3 scripts/download_models.py, or build it with python3 scripts/build_engine.py" + (opt.engine_ops ? " --network " + FastNetworkOf(opt.engine_path) + ")" : std::string(")")), &checked);
   m.runtime.reset(nvinfer1::createInferRuntime(m.logger));
   if (!m.runtime) throw std::runtime_error("TensorRT: createInferRuntime failed");
   m.engine.reset(m.runtime->deserializeCudaEngine(blob.data(), blob.size()));
@@ -521,7 +533,7 @@ F7Pipeline::F7Pipeline(const Options& opt, const RigCalib& rig) : impl_(new Impl
     throw std::runtime_error("TensorRT could not load " + opt.engine_path +
                              " (engines are specific to the GPU model and the TensorRT version" +
                              (opt.engine_ops ? ", and to the version of the kernel library: this one has " + EngineOpsVersion() : std::string()) +
-                             "; or the file is damaged: python3 scripts/build_engine.py " + (opt.engine_ops ? "--network f9 " : "") + "--force)");
+                             "; or the file is damaged: python3 scripts/build_engine.py " + (opt.engine_ops ? "--network " + FastNetworkOf(opt.engine_path) + " " : std::string()) + "--force)");
   m.context.reset(m.engine->createExecutionContext());
   if (!m.context) throw std::runtime_error("TensorRT: createExecutionContext failed");
 
@@ -540,6 +552,16 @@ F7Pipeline::F7Pipeline(const Options& opt, const RigCalib& rig) : impl_(new Impl
       throw std::runtime_error(s.str());
     }
   };
+  if (opt.direct && m.hxon) {                                       // the rows of the network's pictures are those of the engine
+    const std::string in = StemInput(*m.engine);
+    const auto d = dims(in.empty() ? "input_lr" : in.c_str());
+    const int gh = d.size() == 4 ? d[2] * (in.empty() ? 2 : 4) : 0;
+    if (gh != f7::kGridH) {
+      if (gh != 256 && gh != 288 && gh != 320) throw std::runtime_error("the engine " + opt.engine_path + " is for pictures of " + std::to_string(2 * gh) + " rows; the package knows 448, 512, 576 and 640");
+      m.tall = true;
+      m.gx = MakeGrid(1, opt.hx, opt.grid_w, gh); m.gfx = MakeGrid(2, opt.hx, opt.grid_w, gh);
+    }
+  }
   const GridCfg& ge = m.hxon ? m.gx : m.g;                          // the engine's grids
   const GridCfg& gef = m.hxon ? m.gfx : m.gf;
   const int gh4 = ge.RH / 4, gw4 = ge.RW / 4;                      // 56 x 72
@@ -560,7 +582,7 @@ F7Pipeline::F7Pipeline(const Options& opt, const RigCalib& rig) : impl_(new Impl
                                  ", this one has " + tag + "): both must come from the same state of the package");
       m.guide_in = "guide_" + tag;
       m.stem = sk_create(wb.data(), wb.size());
-      if (!m.stem) throw std::runtime_error(std::string("stem kernels: ") + sk_last_error());
+      if (!m.stem || sk_set_rows(m.stem, ih) != 0) throw std::runtime_error(std::string("stem kernels: ") + sk_last_error());
       m.form = 32;
     } else {
       const auto in = dims("input_lr");
@@ -584,7 +606,27 @@ F7Pipeline::F7Pipeline(const Options& opt, const RigCalib& rig) : impl_(new Impl
   } else {
     expect("input_lr", nvinfer1::DataType::kHALF, {8, m.form, ih, iw});
   }
-  expect("output_logit", m.logit_fmt ? nvinfer1::DataType::kHALF : nvinfer1::DataType::kFLOAT, {m.pairs, 64, gh4, gw4});
+  m.two = HasOutput(*m.engine, "output_two");                               // a network with two values per cell
+  if (m.two && (!m.direct || !m.logit_fmt)) throw std::runtime_error("the engine " + opt.engine_path + " gives two values per cell: it needs the direct stages and fp16 logits");
+  m.n_logit = m.two ? static_cast<int>(m.engine->getTensorShape("output_logit").d[1]) : 64;
+  if (m.two && !opt.refine_model.empty() && !opt.refine_auto) throw std::runtime_error("this network runs without the refinement stage (it was not trained for it): leave refine_model out");
+  if (m.two && m.n_logit != 144 && m.n_logit != 160 && m.n_logit != 176) throw std::runtime_error("the engine " + opt.engine_path + " gives two values per cell in a form that this package does not know");
+  if (m.n_logit == 176) {                                                    // its answer is compared with the pictures once more (pair_align.h): a small layer with weights of its own
+    if (!m.stem || m.pairs != 4 || (!opt.refine_model.empty() && !m.tall)) throw std::runtime_error("the engine " + opt.engine_path + ": a network with the comparison of the pictures needs an engine behind the stem, four pairs and, with a refinement stage, more rows than the grid");
+    std::string af = m.opt.stem_model;
+    if (af.size() > 4 && af.compare(af.size() - 4, 4, ".stm") == 0) af.resize(af.size() - 4);
+    af += ".aln";
+    const std::vector<char> ab = ReadModel(af, "cannot open the weights of the comparison stage " + af + " (this engine needs them)");
+    uint32_t c = 0;
+    if (ab.size() > 4) std::memcpy(&c, ab.data() + ab.size() - 4, 4);
+    char tag[9];
+    std::snprintf(tag, sizeof tag, "%08x", c);
+    if (m.stem_in != std::string("stem_") + tag) throw std::runtime_error("the weights of the comparison stage " + af + " do not belong to the engine " + opt.engine_path + ": both must come from the same state of the package");
+    m.align = da_layer(ab.data(), ab.size());
+    if (!m.align) throw std::runtime_error(af + ": " + da_last_error());
+  }
+  expect("output_logit", m.logit_fmt ? nvinfer1::DataType::kHALF : nvinfer1::DataType::kFLOAT, {m.pairs, m.n_logit, gh4, gw4});
+  if (m.two) expect("output_two", nvinfer1::DataType::kFLOAT, {m.pairs, 4, gh4, gw4});
   expect("output_x3", nvinfer1::DataType::kFLOAT, {m.pairs, 3, gh4, gw4});
   if (!m.stem && m.engine->getTensorFormat("input_lr") != nvinfer1::TensorFormat::kHWC8)
     throw std::runtime_error("engine input 'input_lr' is not in HWC8 layout: rebuild the engine with scripts/build_engine.py");
@@ -602,7 +644,13 @@ F7Pipeline::F7Pipeline(const Options& opt, const RigCalib& rig) : impl_(new Impl
     m.Alloc("grey", static_cast<size_t>(8) * m.gd.RH * m.gd.RW * 4 * 2);
     m.Alloc("vl", n1); m.Alloc("vr", n1); m.Alloc("wr", n1);
     m.Alloc("disp", nn * 4); m.Alloc("occ", nn * 4); m.Alloc("conf", nn * 4); m.Alloc("dr", n1 * 4);   // (the second look: the fifth of the first three)
-    m.Alloc("logit", np * 64 * gh4 * gw4 * (m.logit_fmt ? 2 : 4));
+    if (m.tall) {                                                            // the head's answer on the network's rows; the tables of the grey pair, which keeps the pipeline's
+      for (const char* k : {"net_disp", "net_occ", "net_conf"}) m.Alloc(k, np * ge.RH * m.gd.RW * 4);
+      m.Alloc("ctl_grey", static_cast<size_t>(8) * (m.gf.RH / 4 + 1) * (iw + 1) * 8); m.Alloc("cellmask_grey", static_cast<size_t>(8) * (m.gf.RH / 4) * iw * 4);
+    }
+    m.Alloc("logit", np * m.n_logit * gh4 * gw4 * (m.logit_fmt ? 2 : 4));
+    if (m.two) m.Alloc("two", np * 4 * gh4 * gw4 * 4);
+    if (m.align) { m.Alloc("al_grey", static_cast<size_t>(8) * 2 * ih * iw * 8); m.Alloc("al_work", da_workspace_bytes(4, gh4, gw4)); m.Alloc("al_out", da_result_bytes(4, gh4, gw4)); }
     m.Alloc("x3", np * 3 * gh4 * gw4 * 4);
     m.Alloc("tab", nw * 4); m.Alloc("state", nw);
     m.Alloc("ctl", static_cast<size_t>(8) * (ih + 1) * (iw + 1) * 8); m.Alloc("cellmask", static_cast<size_t>(8) * ih * iw * 4);
@@ -638,14 +686,15 @@ F7Pipeline::F7Pipeline(const Options& opt, const RigCalib& rig) : impl_(new Impl
     SphCheck(sph_geometry(m.hd, m.D("rig"), nullptr), "sph_geometry");
     const bool in_ok = m.stem ? m.context->setTensorAddress(m.stem_in.c_str(), m.D(m.stem_half ? "stem16" : "stem")) && m.context->setTensorAddress(m.guide_in.c_str(), m.D("guide"))
                               : m.context->setTensorAddress("input_lr", m.D("lr"));
-    if (!in_ok || !m.context->setTensorAddress("output_logit", m.D("logit")) || !m.context->setTensorAddress("output_x3", m.D("x3")))
+    if (!in_ok || !m.context->setTensorAddress("output_logit", m.D("logit")) || !m.context->setTensorAddress("output_x3", m.D("x3")) ||
+        (m.two && !m.context->setTensorAddress("output_two", m.D("two"))))
       throw std::runtime_error("TensorRT: setTensorAddress failed");
     if (!m.stem && HasInput(*m.engine, "input_l")) {                         // the left images again = the first half of input_lr
       expect("input_l", nvinfer1::DataType::kHALF, {4, m.form, ih, iw});
       if (m.engine->getTensorFormat("input_l") != nvinfer1::TensorFormat::kHWC8 || !m.context->setTensorAddress("input_l", m.D("lr")))
         throw std::runtime_error("direct: engine input input_l must be fp16 HWC8");
     }
-    if (!opt.refine_model.empty()) {
+    if (!opt.refine_model.empty() && !(m.two && opt.refine_auto)) {              // (the stage was trained behind the networks with one value per cell)
       const std::vector<char> rb = ReadModel(opt.refine_model, "cannot open the refinement weights " + opt.refine_model);
       const size_t rws = frf256_workspace_bytes(rb.data(), rb.size(), g.RH, g.RW, 4);
       if (rws == 0) throw std::runtime_error("refinement weights " + opt.refine_model + ": " + frf256_last_error());
@@ -655,11 +704,11 @@ F7Pipeline::F7Pipeline(const Options& opt, const RigCalib& rig) : impl_(new Impl
     std::ostringstream s;
     s << "Fast engine " << opt.engine_path << " (" << blob.size() / (1 << 20) << " MiB, " << (checked ? "checksum right" : "no checksum on record");
     if (opt.engine_ops) s << ", kernel library " << EngineOpsFile() << " " << EngineOpsVersion();
-    s << "), direct stages: input " << (m.form == 48 ? "448x1024" : "448x512 (native columns)") << " sampled from the camera images in one step"
+    s << "), direct stages: input " << gef.RH << (m.form == 48 ? "x1024" : "x512 (native columns)") << " sampled from the camera images in one step"
       << (m.stem ? ", stem and guide convolutions in CUDA kernels [" + m.opt.stem_model + "]" : std::string()) << ", grid " << g.RH << "x" << g.RW << ", logits "
       << (m.logit_fmt ? "fp16 HWC8" : "fp32") << "; ";
     if (m.ref256) s << frf256_describe(m.ref256) << " [" << opt.refine_model << "]";
-    else s << "no refinement stage";
+    else s << (m.align ? "two values per cell, compared in both pictures" : "no refinement stage");
     m.description = s.str();
     return;
   }
@@ -833,12 +882,18 @@ bool F7Pipeline::ApplyMode(Options* o, const std::string& mode, const std::strin
 }
 
 std::string F7Pipeline::EngineFileForMode(const std::string& mode, const std::string& network) {
-  return (network == "f9" ? "f8" : network) + (mode == "refine4" ? "_b224_s2d_t6s.plan" : "_b224_s2d.plan");
+  return (IsFastNetwork(network) ? "f8" : network) + (mode == "refine4" ? "_b224_s2d_t6s.plan" : "_b224_s2d.plan");
 }
 
 // ---- round 37, the fast form
 std::string F7Pipeline::FastEngineFile(const std::string& mode, const std::string& network, double columns, bool second_look) {
-  return network == "f9" && columns == 2.0 && (mode == "f7" || mode == "refine") ? second_look ? "f9_b224_s2d_c20_look_ops.plan" : "f9_b224_s2d_c20_ops.plan" : "";
+  if (!IsFastNetwork(network) || columns != 2.0 || (mode != "f7" && mode != "refine")) return "";
+  if (second_look) return network == "f9" ? "f9_b224_s2d_c20_look_ops.plan" : "";      // (f10 has no engine for a fifth pair)
+  return network + "_b224_s2d_c20_ops.plan";
+}
+std::string F7Pipeline::FastNetworkOf(const std::string& file) {
+  const size_t at = file.find_last_of('/') == std::string::npos ? 0 : file.find_last_of('/') + 1;
+  return file.compare(at, 4, "f10_") == 0 ? "f10" : "f9";
 }
 bool F7Pipeline::IsFastEngineFile(const std::string& file) {
   const std::string e = "_ops.plan";
@@ -874,7 +929,7 @@ void F7Pipeline::EnableDirect(const RigCalib& rig, const std::array<cv::Mat, 4>&
   Impl& m = *impl_;
   const int W = rig.cam[0].width, H = rig.cam[0].height;
   const size_t np = static_cast<size_t>(f7::kPieceH) * f7::kPieceW;
-  const GridCfg gf = MakeGrid(2), gfx = MakeGrid(2, 2.0, 512);
+  const GridCfg gf = MakeGrid(2), gfx = MakeGrid(2, 2.0, 512);              // (the validity maps; a picture with more rows takes them row by row)
   std::vector<uint8_t> alpha(4 * np * 4, 0);
   for (int k = 0; k < 4; ++k) {
     if (rig.cam[k].width != W || rig.cam[k].height != H) throw std::runtime_error("GPU preprocessing: the four cameras must have the same resolution");
@@ -912,20 +967,33 @@ void F7Pipeline::EnableDirect(const RigCalib& rig, const std::array<cv::Mat, 4>&
   std::vector<uint8_t> vl, vr, vlx, vrx;
   masks(gf, &vl, &vr);
   masks(gfx, &vlx, &vrx);
-  const int NCY = 112, NCX = 256, X0 = 32;                                 // cells of 4 rows x 2 native columns; first native column of the window
-  std::vector<uint32_t> cm(static_cast<size_t>(8) * NCY * NCX, 0u);
-  for (int v = 0; v < 8; ++v) {
-    const uint8_t *a = (v < 4 ? vl : vr).data() + static_cast<size_t>(v & 3) * gf.RH * gf.RW, *b = (v < 4 ? vlx : vrx).data() + static_cast<size_t>(v & 3) * gfx.RH * gfx.RW;
-    for (int y = 0; y < gf.RH; ++y) {
-      uint32_t* row = &cm[(static_cast<size_t>(v) * NCY + y / 4) * NCX];
-      for (int x = 0; x < 512; ++x)
-        if (a[static_cast<size_t>(y) * gf.RW + X0 + x]) row[x / 2] |= 1u << ((y & 3) * 2 + (x & 1));
-      for (int x = 0; x < 1024; ++x)
-        if (b[static_cast<size_t>(y) * gfx.RW + x]) row[x / 4] |= 1u << (8 + (y & 3) * 4 + (x & 3));
+  const int NCX = 256, X0 = 32;                                            // cells of 4 rows x 2 native columns; first native column of the window
+  // masks and control points of a picture with `rows` rows over the same view: a row takes the validity of the map's row in which its centre lies
+  auto tables = [&](int rows, std::vector<uint32_t>* cm, std::vector<float>* ctl) {
+    cm->assign(static_cast<size_t>(8) * (rows / 4) * NCX, 0u);
+    for (int v = 0; v < 8; ++v) {
+      const uint8_t *a = (v < 4 ? vl : vr).data() + static_cast<size_t>(v & 3) * gf.RH * gf.RW, *b = (v < 4 ? vlx : vrx).data() + static_cast<size_t>(v & 3) * gfx.RH * gfx.RW;
+      for (int y = 0; y < rows; ++y) {
+        const size_t s = static_cast<size_t>((2 * y + 1) * gf.RH / (2 * rows));
+        uint32_t* row = &(*cm)[(static_cast<size_t>(v) * (rows / 4) + y / 4) * NCX];
+        for (int x = 0; x < 512; ++x)
+          if (a[s * gf.RW + X0 + x]) row[x / 2] |= 1u << ((y & 3) * 2 + (x & 1));
+        for (int x = 0; x < 1024; ++x)
+          if (b[s * gfx.RW + x]) row[x / 4] |= 1u << (8 + (y & 3) * 4 + (x & 3));
+      }
     }
+    *ctl = direct_map::ControlPoints(rig, rows, 512, gf.rpxr, rows == gf.RH ? gf.rpxr_a : gf.rpxr_a * rows / gf.RH, 4, 2);
+  };
+  std::vector<uint32_t> cm;
+  std::vector<float> ctl;
+  if (m.tall) {                                                              // the grey pair of the refinement stage keeps the pipeline's rows
+    tables(gf.RH, &cm, &ctl);
+    Check(cudaMemcpy(m.D("cellmask_grey"), cm.data(), cm.size() * 4, cudaMemcpyHostToDevice), "cell masks");
+    Check(cudaMemcpy(m.D("ctl_grey"), ctl.data(), ctl.size() * 4, cudaMemcpyHostToDevice), "control points");
   }
+  const int NCY = m.gfx.RH / 4;
+  tables(m.gfx.RH, &cm, &ctl);
   Check(cudaMemcpy(m.D("cellmask"), cm.data(), cm.size() * 4, cudaMemcpyHostToDevice), "cell masks");
-  const std::vector<float> ctl = direct_map::ControlPoints(rig, gf.RH, 512, gf.rpxr, gf.rpxr_a, 4, 2);
   Check(cudaMemcpy(m.D("ctl"), ctl.data(), ctl.size() * 4, cudaMemcpyHostToDevice), "control points");
   m.rig = rig;
   m.keep = keep;
@@ -985,8 +1053,12 @@ void* F7Pipeline::DirectNetwork(const std::function<void(double*)>& mark, F7Timi
   }
   if (!m.context->enqueueV3(st)) throw std::runtime_error("TensorRT: enqueueV3 failed");
   mark(&T->engine_ms);
-  if (ds_head(m.D("logit"), m.logit_fmt, m.D("x3"), m.pairs, m.gx.RH / 4, m.gx.RW / 4, m.opt.gate_ratio, m.opt.gate_diff, m.opt.gate_live, m.opt.gate ? 1 : 0, 0.7f,
-              m.D("disp"), m.D("occ"), m.D("conf"), m.bad_dev, st) != 0)
+  void *hd = m.D(m.tall ? "net_disp" : "disp"), *ho = m.D(m.tall ? "net_occ" : "occ"), *hc = m.D(m.tall ? "net_conf" : "conf");
+  const int gh4 = m.gx.RH / 4, gw4 = m.gx.RW / 4, gate = m.opt.gate ? 1 : 0;
+  if (m.align && da_run(m.align, m.D("al_grey"), m.D("logit"), m.D("x3"), m.D("two"), 4, gh4, gw4, m.D("al_work"), m.D("al_out"), st) != 0) throw std::runtime_error(std::string("da_run: ") + da_last_error());
+  if ((m.two ? ds_head2(m.D("logit"), m.n_logit, m.D("x3"), m.D("two"), m.align ? m.D("al_out") : nullptr, m.pairs, gh4, gw4, gate, 0.7f, m.opt.safe_share, m.opt.fair_trust, hd, ho, hc, m.bad_dev, st)
+             : ds_head(m.D("logit"), m.logit_fmt, m.D("x3"), m.pairs, gh4, gw4, m.opt.gate_ratio, m.opt.gate_diff, m.opt.gate_live, gate, 0.7f, hd, ho, hc, m.bad_dev, st)) != 0 ||
+      (m.tall && ds_rows(m.D("net_disp"), m.D("net_occ"), m.D("net_conf"), m.pairs, m.gx.RH, m.gd.RH, m.gd.RW, 0.7f, m.two && m.opt.safe_share > 0.f, m.D("disp"), m.D("occ"), m.D("conf"), st) != 0))
     throw std::runtime_error(std::string("ds_head: ") + ds_last_error());
   if (m.pairs == 5) {   // thin things inside 4.5 m draw the next look, those inside 2 m with full weight; readings nearer than 0.3 m are not taken from it
     SlCheck(sl_thin(m.D("disp"), m.D("vl"), m.gfx.RH / 4, m.look_k / 4.5f, m.look_k / 2.f, m.rows_dev, st));
@@ -1002,7 +1074,7 @@ void* F7Pipeline::DirectNetwork(const std::function<void(double*)>& mark, F7Timi
 
 namespace {
 // SelfTest's pictures: the pairs at twice the column rate, 448 rows x 1024 columns; right(x) = left(x + shift); a square with a texture of its own
-// and kTestStep more shift
+// and kTestStep more shift. A network with more rows gets them resampled
 constexpr int kTestH = 448, kTestW = 1024, kTestStep = 40, kTestY0 = 96, kTestY1 = 224, kTestX0 = 640, kTestX1 = 864;
 constexpr int kTestShift[4] = {24, 48, 88, 136};
 constexpr int kTestRight = 90, kTestTrust = 70;            // per cent that a sound network reaches with a wide margin and a wrong one does not
@@ -1147,9 +1219,14 @@ std::string F7Pipeline::SelfTest(std::string* report) {
   // ---- the pictures, as the engine's input and the refinement stage's grey pair
   uint16_t half[256];
   for (int i = 0; i < 256; ++i) half[i] = Half(i / 127.5f - 1.f);
-  const int NCY = kTestH / 4, NCX = kTestW / 4, C = m.form, P = C == 32 ? 1 : 2;                           // cells; channels per cell; bytes per value
-  std::vector<uint8_t> lr(static_cast<size_t>(2) * m.pairs * NCY * NCX * C * P, 0);
-  std::vector<uint16_t> grey(static_cast<size_t>(8) * 2 * NCY * NCX * 4);
+  const int RN = m.gfx.RH, NCY = kTestH / 4, NCX = kTestW / 4, C = m.form, P = C == 32 ? 1 : 2;            // the network's picture rows; cells of the grey pair; channels per cell; bytes per value
+  std::vector<uint8_t> lr(static_cast<size_t>(2) * m.pairs * (RN / 4) * NCX * C * P, 0);
+  std::vector<uint16_t> grey(static_cast<size_t>(8) * 2 * NCY * NCX * 4), grey_net(m.align ? static_cast<size_t>(8) * 2 * (RN / 4) * NCX * 4 : 0);
+  auto at = [RN](const std::vector<uint8_t>& t, int y, int x) -> int {       // a picture at the network's row y: between its two nearest rows
+    if (RN == kTestH) return t[static_cast<size_t>(y) * kTestW + x];
+    const int q = std::max((2 * y + 1) * kTestH - RN, 0), y0 = q / (2 * RN), f = q % (2 * RN), y1 = std::min(y0 + 1, kTestH - 1);
+    return (t[static_cast<size_t>(y0) * kTestW + x] * (2 * RN - f) + t[static_cast<size_t>(y1) * kTestW + x] * f + RN) / (2 * RN);
+  };
   std::array<std::future<void>, 4> jobs;
   for (int p = 0; p < 4; ++p) {
     jobs[p] = std::async(std::launch::async, [&, p]() {
@@ -1166,24 +1243,34 @@ std::string F7Pipeline::SelfTest(std::string* report) {
         }
       }
       for (int e = 0; e < 2; ++e) {
-        const size_t base = static_cast<size_t>(p + m.pairs * e) * NCY * NCX;
-        for (int y = 0; y < kTestH; ++y) {
+        const size_t base = static_cast<size_t>(p + m.pairs * e) * (RN / 4) * NCX;
+        for (int y = 0; y < RN; ++y) {
           for (int x = 0; x < kTestW; ++x) {
-            const size_t cell = base + static_cast<size_t>(y / 4) * NCX + x / 4, o = static_cast<size_t>(y) * kTestW + x;
+            const size_t cell = base + static_cast<size_t>(y / 4) * NCX + x / 4;
             for (int c = 0; c < 3; ++c) {
               if (C == 48) {
-                reinterpret_cast<uint16_t*>(lr.data())[cell * 48 + c * 16 + (y & 3) * 4 + (x & 3)] = half[view[e][c][o]];
+                reinterpret_cast<uint16_t*>(lr.data())[cell * 48 + c * 16 + (y & 3) * 4 + (x & 3)] = half[at(view[e][c], y, x)];
               } else if (!(x & 1)) {                                         // native columns: the mean of the two fine ones
-                const int v = (view[e][c][o] + view[e][c][o + 1] + 1) / 2, ch = c * 8 + (y & 3) * 2 + ((x >> 1) & 1);
+                const int v = (at(view[e][c], y, x) + at(view[e][c], y, x + 1) + 1) / 2, ch = c * 8 + (y & 3) * 2 + ((x >> 1) & 1);
                 if (C == 32) lr[cell * 32 + ch] = static_cast<uint8_t>(v - 128);
                 else reinterpret_cast<uint16_t*>(lr.data())[cell * 24 + ch] = half[v];
               }
             }
-            if (!(x & 1)) {
-              int g = 0;
-              for (int c = 0; c < 3; ++c) g += view[e][c][o] + view[e][c][o + 1];
-              grey[(static_cast<size_t>(p + 4 * e) * 2 * NCY * NCX + static_cast<size_t>(y / 2) * NCX + x / 4) * 4 + (y & 1) * 2 + ((x >> 1) & 1)] = Half(g / 765.f - 1.f);
-            }
+          }
+        }
+        for (int y = 0; y < RN && m.align; ++y) {                            // the grey pair of the comparison stage: the network's rows
+          for (int x = 0; x < kTestW; x += 2) {
+            int g = 0;
+            for (int c = 0; c < 3; ++c) g += (at(view[e][c], y, x) + at(view[e][c], y, x + 1) + 1) / 2;
+            grey_net[(static_cast<size_t>(p + 4 * e) * 2 * (RN / 4) * NCX + static_cast<size_t>(y / 2) * NCX + x / 4) * 4 + (y & 1) * 2 + ((x >> 1) & 1)] = Half(g / 382.5f - 1.f);
+          }
+        }
+        for (int y = 0; y < kTestH; ++y) {                                   // the refinement stage's grey pair: always 448 rows
+          for (int x = 0; x < kTestW; x += 2) {
+            const size_t o = static_cast<size_t>(y) * kTestW + x;
+            int g = 0;
+            for (int c = 0; c < 3; ++c) g += view[e][c][o] + view[e][c][o + 1];
+            grey[(static_cast<size_t>(p + 4 * e) * 2 * NCY * NCX + static_cast<size_t>(y / 2) * NCX + x / 4) * 4 + (y & 1) * 2 + ((x >> 1) & 1)] = Half(g / 765.f - 1.f);
           }
         }
       }
@@ -1192,6 +1279,7 @@ std::string F7Pipeline::SelfTest(std::string* report) {
   for (auto& j : jobs) j.get();
   Check(cudaMemcpy(m.D("lr"), lr.data(), std::min(lr.size(), m.dev.at("lr").second), cudaMemcpyHostToDevice), "self-test input");
   Check(cudaMemcpy(m.D("grey"), grey.data(), grey.size() * 2, cudaMemcpyHostToDevice), "self-test input");
+  if (m.align) Check(cudaMemcpy(m.D("al_grey"), grey_net.data(), grey_net.size() * 2, cudaMemcpyHostToDevice), "self-test input");
   // ---- the network (with the second look: at the middle of the first pair)
   if (m.pairs == 5) { m.h_place[0] = 0; m.h_place[1] = m.gd.RH / 2; m.h_place[2] = 1; }
   F7Timing T;
@@ -1270,12 +1358,12 @@ std::string F7Pipeline::CameraTest(std::string* report) {
   F7Timing T;
   const Output out = RunDirect(images, &T);
   // ---- 1. the samples: every 5th row and 7th column of the eight views (steps that meet every place within a cell)
-  std::vector<uint8_t> lr, gb, mb;
+  std::vector<uint8_t> lr, gb, mb, mg;
   Debug("lr", &lr); Debug("cellmask", &mb);
   if (m.ref256) Debug("grey", &gb);
-  const uint32_t* mask = reinterpret_cast<const uint32_t*>(mb.data());
+  if (m.tall) Debug("cellmask_grey", &mg);
   const uint16_t *half = reinterpret_cast<const uint16_t*>(lr.data()), *grey = m.ref256 ? reinterpret_cast<const uint16_t*>(gb.data()) : nullptr;
-  const int NCY = kTestH / 4, NCX = kTestW / 4, C = m.form, fine = C == 48 ? 2 : 1;      // cells; channels per cell; sampled columns per native one
+  const int NCX = kTestW / 4, C = m.form, fine = C == 48 ? 2 : 1;                        // cells of a row; channels per cell; sampled columns per native one
   const GridCfg gf = MakeGrid(2);
   const auto frames = direct_map::PairFrames(m.rig, f7::kAlphaC);
   float taps[8];
@@ -1290,13 +1378,17 @@ std::string F7Pipeline::CameraTest(std::string* report) {
         if (!std::isfinite(d)) d = 1e6;                                      // a value that is not a number
         if (d > s.off) { s.off = d; s.view = v; s.y = y; s.x = x; s.c = c; }
       };
-      for (int y = 0; y < kTestH; y += 5) {
+      // the network's picture; if it has other rows than the grey pair, then the grey pair
+      for (int part = 0; part < (m.tall && grey ? 2 : 1); ++part) {
+      const int rows = part ? kTestH : m.gfx.RH;
+      const uint32_t* mask = reinterpret_cast<const uint32_t*>((part ? mg : mb).data());
+      for (int y = 0; y < rows; y += 5) {
         for (int x = 0; x < 512 * fine; x += 7) {
           const int cx = x / (2 * fine), i = y & 3, j = x % (2 * fine);
-          const size_t cell = (static_cast<size_t>(v) * NCY + y / 4) * NCX + cx, shown = cell + (v < 4 ? 0 : m.pairs - 4) * static_cast<size_t>(NCY) * NCX;
+          const size_t cell = (static_cast<size_t>(v) * (rows / 4) + y / 4) * NCX + cx, shown = cell + (v < 4 ? 0 : m.pairs - 4) * static_cast<size_t>(rows / 4) * NCX;
           const bool seen = (mask[cell] >> (fine == 2 ? 8 + i * 4 + j : i * 2 + j)) & 1u;
           double want[3] = {0, 0, 0}, pu = 0, pv = 0;                        // red, green, blue; a direction the camera does not see is black
-          if (seen) direct_map::GridToFisheye(m.rig, frames, v, y, (x + 0.5) / fine - 0.5, kTestH, 512, gf.rpxr, gf.rpxr_a, &pu, &pv);
+          if (seen) direct_map::GridToFisheye(m.rig, frames, v, y, (x + 0.5) / fine - 0.5, rows, 512, gf.rpxr, part ? gf.rpxr_a : m.gfx.rpxr_a, &pu, &pv);
           for (int k = 0; seen && k < 4; ++k) {
             const double a = pu + taps[2 * k], b = pv + taps[2 * k + 1], a0 = std::floor(a), b0 = std::floor(b), fa = a - a0, fb = b - b0;
             for (int q = 0; q < 4; ++q) {
@@ -1305,15 +1397,16 @@ std::string F7Pipeline::CameraTest(std::string* report) {
               for (int c = 0; c < 3; ++c) want[c] += w * img[(static_cast<size_t>(py) * W + px) * 3 + 2 - c];
             }
           }
-          s.n += seen;
-          for (int c = 0; c < 3; ++c) {
+          s.n += seen && !part;
+          for (int c = 0; !part && c < 3; ++c) {
             const double got = C == 32 ? static_cast<uint8_t>(lr[shown * 32 + c * 8 + i * 2 + j] + 128) : 127.5 * (Float(half[shown * C + (C == 48 ? c * 16 + i * 4 + j : c * 8 + i * 2 + j)]) + 1.0);
             off(std::fabs(got - want[c]), y, x, c);
             s.low[c] += seen && want[c] <= 0.25; s.high[c] += want[c] >= 254.75;
           }
-          if (grey && fine == 1)
-            off(std::fabs(127.5 * (Float(grey[((static_cast<size_t>(v) * 2 * NCY + y / 2) * NCX + cx) * 4 + (y & 1) * 2 + j]) + 1.0) - (want[0] + want[1] + want[2]) / 3), y, x, 3);
+          if (grey && fine == 1 && rows == kTestH)
+            off(std::fabs(127.5 * (Float(grey[((static_cast<size_t>(v) * (rows / 2) + y / 2) * NCX + cx) * 4 + (y & 1) * 2 + j]) + 1.0) - (want[0] + want[1] + want[2]) / 3), y, x, 3);
         }
+      }
       }
       return s;
     });
@@ -1349,7 +1442,7 @@ std::string F7Pipeline::CameraTest(std::string* report) {
   for (int own = 0; own < (m.ref256 ? 2 : 1); ++own) {
   if (own) {
     SphCheck(sph_warp(m.hd, m.D("disp"), m.D("vl"), m.D("dr"), m.D("wr"), m.stream), "sph_warp");
-    if (ds_merge(m.hd, m.D("tab"), m.D("state"), m.D("disp"), m.D("dr"), m.D("wr"), m.D("occ"), m.D("conf"), m.q_dev, m.tr_dev, m.stream) != 0)
+    if (ds_merge(m.hd, m.D("tab"), m.D("state"), m.D("disp"), m.D("dr"), m.D("wr"), m.D("occ"), m.D("conf"), m.two && m.opt.safe_share > 0.f, m.q_dev, m.tr_dev, m.stream) != 0)
       throw std::runtime_error(std::string("ds_merge: ") + ds_last_error());
     Check(cudaStreamSynchronize(m.stream), "self-test");
   }
@@ -1464,13 +1557,14 @@ F7Pipeline::Output F7Pipeline::RunDirect(const uint8_t* host, F7Timing* timing) 
   if (it == m.tex.end()) throw std::runtime_error("direct: RunImages needs a buffer from AllocImages");
   const unsigned long long* tex = it->second.data();
   auto gpu = [&]() {
-    if (ds_sample(m.D("ctl"), m.D("cellmask"), tex, m.cam8, m.gfx.RH / 4, m.gfx.RW / 4, m.form, m.pairs, m.D("lr"), m.ref256 ? m.D("grey") : nullptr, st) != 0)
+    if (ds_sample(m.D("ctl"), m.D("cellmask"), tex, m.cam8, m.gfx.RH / 4, m.gfx.RW / 4, m.form, m.pairs, m.D("lr"), m.align ? m.D("al_grey") : m.ref256 && !m.tall ? m.D("grey") : nullptr, st) != 0 ||
+        (m.ref256 && m.tall && ds_sample(m.D("ctl_grey"), m.D("cellmask_grey"), tex, m.cam8, m.gf.RH / 4, m.gfx.RW / 4, 0, 4, nullptr, m.D("grey"), st) != 0))
       throw std::runtime_error(std::string("ds_sample: ") + ds_last_error());
     mark(&T.pieces_ms);
     void* d = DirectNetwork(mark, &T);
     SphCheck(sph_warp(m.hd, d, m.D("vl"), m.D("dr"), m.D("wr"), st), "sph_warp");
     mark(&T.warp_ms);
-    if (ds_merge(m.hd, m.D("tab"), m.D("state"), d, m.D("dr"), m.D("wr"), m.D("occ"), m.D("conf"), m.q_dev, m.tr_dev, st) != 0)
+    if (ds_merge(m.hd, m.D("tab"), m.D("state"), d, m.D("dr"), m.D("wr"), m.D("occ"), m.D("conf"), m.two && m.opt.safe_share > 0.f, m.q_dev, m.tr_dev, st) != 0)
       throw std::runtime_error(std::string("ds_merge: ") + ds_last_error());
     mark(&T.merge_ms);
   };
@@ -1856,6 +1950,8 @@ F7Pipeline::Output F7Pipeline::RunAny(const uint8_t* host, bool images, bool bgr
   return Output{m.h_q, m.h_ok, m.h_tr};
 }
 
+bool F7Pipeline::Probabilities() const { return impl_->two; }
+
 bool F7Pipeline::UsesCudaGraph() const {
   for (const auto& kv : impl_->graphs_img)
     if (kv.second) return true;
@@ -1957,6 +2053,16 @@ void CloudBuilder::ComputeSafe(int k, const F7Pipeline::Output& out, const Cloud
   std::vector<float>& trusted = trusted_[k];                                   // the trusted values (0 elsewhere), with a border of zeros
   std::vector<float>& safe = safe_[k];
   trusted.resize(static_cast<size_t>(H + 2 * kEdge) * kLine, 0.f);
+  if (opt.sure_rule) {  // safe_ holds the pixels' points, front_ their stops
+    SureRule p = opt.sure;
+    p.hole = std::min(R, 40);
+    p.around = std::min(p.around, R);
+    safe.resize(n);
+    front_[k].resize(n);
+    use_[k].resize(n);
+    SureOrSafe(H, W, K, out.q + base, out.state + base, out.trust + base, p, qlo, qhi, work_[k].data(), safe.data(), front_[k].data(), use_[k].data(), &work_[k][2], &from_[k]);
+    return;
+  }
   if (opt.own_rule) {   // safe_ holds the value of every point (own reading or safe value), use_ which of them it is
     OwnRule p = opt.rule;
     p.surface = p.base = p.solid = opt.trust_min;
@@ -2113,7 +2219,7 @@ size_t CloudBuilder::RulePoints(int k, const F7Pipeline::Output& out, const Clou
     const size_t row = static_cast<size_t>(r) * W;
     const float *q = out.q + base + row, *tr = out.trust + base + row, *value = safe_[k].data() + row, *ray = rays_[k].data() + 3 * row;
     const uint8_t *st = out.state + base + row, *use = use_[k].data() + row;
-    const float* front = cells && opt.front_stops ? front_[k].data() + row : nullptr;
+    const float* front = opt.sure_rule || (cells && opt.front_stops) ? front_[k].data() + row : nullptr;
     auto add = [&](int c, float m, bool is_safe, bool is_sparse) {
       if (is_sparse) sparse_[k].push_back({static_cast<uint32_t>((p - xyz) / 3), safe});
       p[0] = cx + ray[3 * c] * m;
@@ -2129,6 +2235,11 @@ size_t CloudBuilder::RulePoints(int k, const F7Pipeline::Output& out, const Clou
       if (opt.keep_filled && st[c] == 2) {                                     // (test only: a filled value as it is)
         const float m = K / std::max(q[c], 1e-3f);
         if (q[c] > 0.f && m >= opt.range_min && m <= opt.range_max) add(c, m, false, false);
+        continue;
+      }
+      if (opt.sure_rule) {
+        if (value[c] > 0.f) add(c, range[c], use[c] != 1, false);
+        if (front[c] > 0.f) add(c, K / front[c], true, cells);
         continue;
       }
       if (!(value[c] > 0.f)) continue;
@@ -2147,7 +2258,7 @@ size_t CloudBuilder::RulePoints(int k, const F7Pipeline::Output& out, const Clou
 }
 
 size_t CloudBuilder::Points(int k, const F7Pipeline::Output& out, const CloudOptions& opt, float* xyz, float* safe_xyz) const {
-  if (opt.own_rule && opt.safe_fill_radius > 0) return RulePoints(k, out, opt, xyz, safe_xyz);
+  if ((opt.own_rule || opt.sure_rule) && opt.safe_fill_radius > 0) return RulePoints(k, out, opt, xyz, safe_xyz);
   sparse_[k].clear();
   constexpr int H = f7::kWinH, W = f7::kWinW;
   const int stride = std::max(1, opt.stride);

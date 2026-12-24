@@ -2,7 +2,7 @@
 #include "tail_refiner_input8.cuh"
 #include "tail.h"
 using namespace sa;
-constexpr int CH = 56, CW = 128, CHW = CH * CW, G_DC = G_DH, G_RIN = G_DC + CL<3, 12>::END, G_C2 = G_RIN + RL::END, G_ALL = G_C2 + 2 * CL<8, 8>::END, CB_ = 32 * SG_W;
+constexpr int CH = ROWS0, CW = 128, CHW = CH * CW, G_DC = G_DH, G_RIN = G_DC + CL<3, 12>::END, G_C2 = G_RIN + RL::END, G_ALL = G_C2 + 2 * CL<8, 8>::END, CB_ = 32 * SG_W;
 constexpr size_t SH_D = static_cast<size_t>(ST_SHARED_GROUPS((CL<3, 12>::WC + SG_W), (CL<3, 12>::END))) * 512, SH_C = static_cast<size_t>(ST_SHARED_GROUPS((CL<8, 8>::WC + SG_W), (CL<8, 8>::END))) * 512, SH_I = static_cast<size_t>(ST_SHARED_GROUPS((RL::C1 + SR_W), RL::END)) * 512;
 int st_cat_init() {
   cudaError_t e = cudaSuccess; auto lim = [&](auto* k, size_t n) { if (e == cudaSuccess) e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(n)); };

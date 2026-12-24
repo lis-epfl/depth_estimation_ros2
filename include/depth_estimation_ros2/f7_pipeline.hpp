@@ -12,6 +12,7 @@
 
 #include "depth_estimation_ros2/fast_jpeg.hpp"
 #include "depth_estimation_ros2/own_or_fill.hpp"
+#include "depth_estimation_ros2/sure_or_safe.hpp"
 #include "depth_estimation_ros2/rig_calibration.hpp"
 
 namespace depth_estimation {
@@ -80,7 +81,12 @@ class F7Pipeline {
     // warp and the merge into the camera windows run as they always did. Not with refinement 4.
     double hx = 1.0;
     int grid_w = 0;
+    // The rows of its pictures are not an option: an engine for 512, 576 or 640 rows over the same view (instead of 448: more rows per degree, things that
+    // run along the baseline are seen better) says so itself. Its answer is brought back to 224 rows directly behind the head (nearest trusted value,
+    // else the most trusted one); everything behind it stays as it is.
     bool gate = true;          // gated hard selection in the head
+    float safe_share = 0.f;    // networks with two values per cell: 0.1 = the trust of an uncertain pixel (below 0.7) says instead where the ray may end safely (direct_stages.h, ds_head2); 0 = off
+    float fair_trust = 0.f;    // with it: an uncertain pixel of at least this trust may mark an obstacle together with its neighbours (sure_or_safe.hpp); the node: 0.5, more likely right than wrong
     float gate_ratio = 1.5f, gate_diff = 1.0f, gate_live = 1e-3f;
     bool blend = true;         // weighted merge of the two runs of a camera
     int fill_radius = 3;       // coverage fill radius in window pixels (0 = off)
@@ -151,16 +157,19 @@ class F7Pipeline {
   static bool ApplyMode(Options* o, const std::string& mode, const std::string& models_dir, std::string* err);
   // The engine file of a mode in models/: "<network>_b224_s2d.plan" (f7, refine), "<network>_b224_s2d_t6s.plan" (refine4).
   // `network` = which version of the network (ROS parameter / launch argument network): "f7" (synthetic training only), "f8" (trained with real
-  // images) or "f9" (trained further, with zeros in 26 layers and 8-bit numbers throughout). f7 and f8 are standard TensorRT engines; f9 exists as a fast
-  // engine only (FastEngineFile), so for "f9" the file named here is the one of f8: it takes over where f9 cannot run.
+  // images), "f9" (trained further, with zeros in 26 layers and 8-bit numbers throughout) or "f10" (pictures of 576 rows, two values with a probability per
+  // cell, the two pictures compared at the values: pair_align.h). f7 and f8 are standard TensorRT engines; f9 and f10 exist as fast engines only
+  // (FastEngineFile), so for them the file named here is the one of f8: it takes over where they cannot run.
   static std::string EngineFileForMode(const std::string& mode, const std::string& network = "f7");
-  static bool KnownNetwork(const std::string& network) { return network == "f7" || network == "f8" || network == "f9"; }
-  // Round 37, the fast form: network f9. FastEngineFile: its engine file in models/ ("" = there is none for this network, mode and column rate);
+  static bool KnownNetwork(const std::string& network) { return network == "f7" || network == "f8" || IsFastNetwork(network); }
+  static bool IsFastNetwork(const std::string& network) { return network == "f9" || network == "f10"; }
+  // Round 37, the fast form: networks f9 and f10. FastEngineFile: their engine file in models/ ("" = there is none for this network, mode and column rate);
   // IsFastEngineFile: the name of a file says that it is one (*_ops.plan). WhyNotFast: "" if the fast form can run these options, else
   // what it does not support, in words. SetFast switches it on.
   // second_look (docs/how_it_works.md): the engine for five pairs per run; the pipeline sees in the engine how many it takes.
   static std::string FastEngineFile(const std::string& mode, const std::string& network, double columns, bool second_look = false);
   static bool IsFastEngineFile(const std::string& file);
+  static std::string FastNetworkOf(const std::string& file);      // "f10" if the name of a fast engine's file begins with f10_, else "f9"
   static std::string WhyNotFast(const Options& o);
   static void SetFast(Options* o, const std::string& engine_path);
   F7Pipeline(const F7Pipeline&) = delete;
@@ -211,6 +220,8 @@ class F7Pipeline {
   bool Debug(const std::string& name, std::vector<uint8_t>* bytes);
 
   std::string Describe() const;
+  // The engine gives every value a probability (two values per cell): with Options::safe_share the trust of an uncertain pixel says where its ray may end (sure_or_safe.hpp)
+  bool Probabilities() const;
   bool UsesCudaGraph() const;
 
   // Round 37, checks of the network's output.
@@ -262,6 +273,10 @@ struct CloudOptions {
   // safe cloud only; surface, base and radius of the rule are taken from trust_min and safe_fill_radius. false: the rule of round 36.
   bool own_rule = false;
   OwnRule rule;
+  // Networks that give every value a probability (F7Pipeline::Probabilities(), Options::safe_share > 0): the network says itself where an uncertain ray may end (sure_or_safe.hpp).
+  // Takes the place of own_rule and of the fill rules; with the safe cloud only, safe_fill_radius is its SureRule::hole. Its stops are sparse points.
+  bool sure_rule = false;
+  SureRule sure;
   // SPARSE safe points (own_rule only). The fleet's map builder stops a clearing ray at a voxel with one point and marks a voxel as occupied
   // from ten points on. A point that is only there because the network is unsure should do the first, not the second: of the points named
   // here at most one per cell of sparse_cell metres (body frame, the four windows together) is kept; 0 = off (all of them).
@@ -307,7 +322,9 @@ class CloudBuilder {
   size_t RulePoints(int cam, const F7Pipeline::Output& out, const CloudOptions& opt, float* xyz, float* safe_xyz) const;   // Points() with own_rule
   mutable std::array<std::vector<float>, 4> trusted_, safe_;   // safe cloud scratch, per window
   mutable std::array<std::vector<uint8_t>, 4> use_;            // own_rule: what the pixel's point is (own_or_fill.hpp)
-  mutable std::array<std::vector<float>, 4> around_, front_;   // own_rule: scratch of OwnOrFill; its points in front of a safe value (front_stops)
+  mutable std::array<std::vector<float>, 4> around_, front_;   // own_rule: scratch of OwnOrFill; its points in front of a safe value (front_stops). sure_rule: the stops
+  mutable std::array<std::array<std::vector<float>, 3>, 4> work_;   // sure_rule: scratch of SureOrSafe
+  mutable std::array<std::vector<uint8_t>, 4> from_;
   struct Sparse { uint32_t at, safe; };                         // a point to be thinned: its place among the window's points and among its safe points
   mutable std::array<std::vector<Sparse>, 4> sparse_;
   void ThinWindow(int cam, const CloudOptions& opt, float* xyz, float* safe_xyz, size_t* points) const;

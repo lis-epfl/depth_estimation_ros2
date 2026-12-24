@@ -21,15 +21,15 @@ constexpr size_t SH_F = static_cast<size_t>(ST_SHARED_GROUPS(UW1 + ST_W, UEND)) 
 int st_fuse_weight_bytes(int level) { return (n_lin(level ? 256 : 128, 128) + UEND) * 512; }
 int st_fuse_init() {
   cudaError_t e = cudaSuccess; auto lim = [&](auto* k) { if (e == cudaSuccess) e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(SH_F)); };
-  lim(k_ufuse<I8C32, 56, 128>); lim(k_ufuse<I8C32, 28, 64>); lim(k_ufuse<F16HWC, 56, 128>); lim(k_ufuse<F16HWC, 28, 64>); lim(k_ufuse<Q8S, 56, 128>); return static_cast<int>(e);
+  lim(k_ufuse<I8C32, ROWS0, 128>); lim(k_ufuse<I8C32, ROWS1, 64>); lim(k_ufuse<F16HWC, ROWS0, 128>); lim(k_ufuse<F16HWC, ROWS1, 64>); lim(k_ufuse<Q8S, ROWS0, 128>); return static_cast<int>(e);
 }
 int st_fuse_go(int level, const void* z0, const void* z1, void* out, int f0, int f1, int fo, float s0, float s1, float so, const void* wt, void* ws, int N, int sms, cudaStream_t st) {
-  const uint4 *w = static_cast<const uint4*>(wt), *t = static_cast<const uint4*>(ws); const int HW = level ? 14 * 32 : 28 * 64, nb = (N * HW / 16 + 3) / 4; if ((N * HW / 16) % 4 || (f1 != I8C32 && f1 != F16HWC) || (f0 != I8C32 && f0 != F16HWC)) return -1;
+  const uint4 *w = static_cast<const uint4*>(wt), *t = static_cast<const uint4*>(ws); const int HW = level ? ROWS2 * 32 : ROWS1 * 64, nb = (N * HW / 16 + 3) / 4; if ((N * HW / 16) % 4 || (f1 != I8C32 && f1 != F16HWC) || (f0 != I8C32 && f0 != F16HWC)) return -1;
   if (level) { if (f1 == I8C32) k_lint<I8C32, 32, 16><<<nb, 128, 0, st>>>(z1, ws, s1, w, HW); else k_lint<F16HWC, 32, 16><<<nb, 128, 0, st>>>(z1, ws, s1, w, HW); }
   else { if (f1 == I8C32) k_lint<I8C32, 16, 16><<<nb, 128, 0, st>>>(z1, ws, s1, w, HW); else k_lint<F16HWC, 16, 16><<<nb, 128, 0, st>>>(z1, ws, s1, w, HW); }
   if (const cudaError_t e = cudaGetLastError()) return static_cast<int>(e);
   w += n_lin(level ? 256 : 128, 128) * 32;
-  if (level) { if (fo == I8C32) k_ufuse<I8C32, 28, 64><<<sms, 32 * ST_W, SH_F, st>>>(z0, t, out, f0, s0, so, w, N); else k_ufuse<F16HWC, 28, 64><<<sms, 32 * ST_W, SH_F, st>>>(z0, t, out, f0, s0, so, w, N); }
-  else { if (fo == Q8S) k_ufuse<Q8S, 56, 128><<<sms, 32 * ST_W, SH_F, st>>>(z0, t, out, f0, s0, 1.f, w, N); else if (fo == I8C32) k_ufuse<I8C32, 56, 128><<<sms, 32 * ST_W, SH_F, st>>>(z0, t, out, f0, s0, so, w, N); else k_ufuse<F16HWC, 56, 128><<<sms, 32 * ST_W, SH_F, st>>>(z0, t, out, f0, s0, so, w, N); }
+  if (level) { if (fo == I8C32) k_ufuse<I8C32, ROWS1, 64><<<sms, 32 * ST_W, SH_F, st>>>(z0, t, out, f0, s0, so, w, N); else k_ufuse<F16HWC, ROWS1, 64><<<sms, 32 * ST_W, SH_F, st>>>(z0, t, out, f0, s0, so, w, N); }
+  else { if (fo == Q8S) k_ufuse<Q8S, ROWS0, 128><<<sms, 32 * ST_W, SH_F, st>>>(z0, t, out, f0, s0, 1.f, w, N); else if (fo == I8C32) k_ufuse<I8C32, ROWS0, 128><<<sms, 32 * ST_W, SH_F, st>>>(z0, t, out, f0, s0, so, w, N); else k_ufuse<F16HWC, ROWS0, 128><<<sms, 32 * ST_W, SH_F, st>>>(z0, t, out, f0, s0, so, w, N); }
   return static_cast<int>(cudaGetLastError());
 }

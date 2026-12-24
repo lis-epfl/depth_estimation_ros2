@@ -192,10 +192,10 @@ __global__ __launch_bounds__(32 * SR_W, 1) void k_rin(const void* f, const half*
   }
 }
 
-template __global__ void k_dh<56, 128>(const half*, char*, float*, const uint4*, int);
-template __global__ void k_dc<56, 128>(const char*, const float*, char*, float*, const uint4*, int);
-template __global__ void k_c2<Q8S, 56, 128>(const char*, const float*, char*, float*, const uint4*, int);
-#define G_(FO) template __global__ void k_rin<FO, 56, 128>(const void*, const half*, const half*, const half*, const half*, const char*, const float*, char*, float*, char*, int, float, const float*, float, const uint4*, int);
+template __global__ void k_dh<ROWS0, 128>(const half*, char*, float*, const uint4*, int);
+template __global__ void k_dc<ROWS0, 128>(const char*, const float*, char*, float*, const uint4*, int);
+template __global__ void k_c2<Q8S, ROWS0, 128>(const char*, const float*, char*, float*, const uint4*, int);
+#define G_(FO) template __global__ void k_rin<FO, ROWS0, 128>(const void*, const half*, const half*, const half*, const half*, const char*, const float*, char*, float*, char*, int, float, const float*, float, const uint4*, int);
 G_(Q8S) G_(I8C32) G_(F16HWC)
 #undef G_
 

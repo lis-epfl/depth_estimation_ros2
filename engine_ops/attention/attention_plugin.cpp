@@ -16,13 +16,16 @@
 #include "attention.h"
 
 using namespace nvinfer1;
+extern "C" const SfApi* sf_api_r72();                                     // the kernels for 72 rows of cells (rows.h)
 namespace {
 constexpr char NAME[] = "SphAttnFull"; constexpr char VER[] = DEPTH_OPS_VERSION; constexpr int MAXT = 8;
 struct Cfg { int32_t kind = 0; int32_t w1 = 0; bool loaded = false; };       // loaded: out of an engine file, not while one is built
 int n_in(int k) { return k == 0 ? 4 : k == 3 || k == 4 ? 2 : 1; }
 int n_out(int k) { return k == 2 ? 2 : 1; }
-size_t weight_bytes(int k) { switch (k) { case 0: return sf_mrt_weight_bytes(); case 1: return sf_pyr3_weight_bytes(); case 2: return sf_pyr23_weight_bytes(); case 3: return sf_fuse_weight_bytes(1); case 4: return sf_fuse_weight_bytes(0); default: return 0; } }
 struct Sz { int N, H, W; };
+const SfApi* api(int H) { const int r = rows_set(H); return r == 56 ? sf_api() : r == 72 ? sf_api_r72() : nullptr; }       // by the height of a tensor; nullptr: no kernels
+// bytes of the weight stream of a part whose first input has H rows (0: no such part). The position tables of level 3 are longer with 9 rows than with 7
+size_t weight_bytes(int k, int H) { const SfApi* a = api(H); if (!a) return 0; switch (k) { case 0: return sf_mrt_weight_bytes(); case 1: return a->pyr3_weight_bytes(); case 2: return a->pyr23_weight_bytes(); case 3: return sf_fuse_weight_bytes(1); case 4: return sf_fuse_weight_bytes(0); default: return 0; } }
 Sz sz(const Dims& d) { return {static_cast<int>(d.d[0]), static_cast<int>(d.d[2]), static_cast<int>(d.d[3])}; }
 
 class Plugin : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
@@ -56,12 +59,12 @@ class Plugin : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBui
     return 0;
   }
   size_t getWorkspaceSize(DynamicPluginTensorDesc const* in, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override {
-    const Sz s = sz(in[0].desc.dims);
+    const Sz s = sz(in[0].desc.dims); const SfApi* a = api(s.H); if (!a) return 0;
     switch (c_.kind) {
-      case 0: { const int W2 = sz(in[2].desc.dims).W; return sf_mrt_workspace_bytes(s.N, w1(W2), W2, W2 / 2); }
-      case 2: return sf_fuse_workspace_bytes(s.N, 128, 7, s.W / 2);
-      case 3: return sf_fuse_workspace_bytes(s.N, 64, 14, sz(in[1].desc.dims).W);
-      case 4: return sf_fuse_workspace_bytes(s.N, 64, 28, 64);
+      case 0: { const int W2 = sz(in[2].desc.dims).W; return a->mrt_workspace_bytes(s.N, w1(W2), W2, W2 / 2); }
+      case 2: return a->fuse_workspace_bytes(s.N, 128, s.H / 2, s.W / 2);
+      case 3: return a->fuse_workspace_bytes(s.N, 64, s.H / 2, sz(in[1].desc.dims).W);
+      case 4: return a->fuse_workspace_bytes(s.N, 64, s.H / 2, 64);
       default: return 0;
     }
   }
@@ -71,29 +74,31 @@ class Plugin : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBui
   int32_t onShapeChange(PluginTensorDesc const* in, int32_t nin, PluginTensorDesc const*, int32_t nout) noexcept override {
     if (nin != n_in(c_.kind) + 1 || nout != n_out(c_.kind)) return 1;
     const Dims& w = in[nin - 1].dims; size_t n = 4; for (int i = 0; i < w.nbDims; ++i) n *= w.d[i];
-    if (n != weight_bytes(c_.kind)) { fprintf(stderr, "%s: weight stream has %zu bytes, the kernels of kind %d expect %zu\n", NAME, n, c_.kind, weight_bytes(c_.kind)); return 1; }
-    const Sz a = sz(in[0].dims); bool ok = a.N > 0 && a.N % 2 == 0;
+    const size_t want = weight_bytes(c_.kind, sz(in[0].dims).H);
+    if (n != want) { fprintf(stderr, "%s: weight stream has %zu bytes, the kernels of kind %d expect %zu\n", NAME, n, c_.kind, want); return 1; }
+    const Sz a = sz(in[0].dims); bool ok = a.N > 0 && a.N % 2 == 0; const int R = rows_set(a.H);       // 56 or 72 rows of cells at level 0
     auto is = [&](int i, int C, int H, int W) { const Dims& d = in[i].dims; return d.nbDims == 4 && d.d[0] == a.N && d.d[1] == C && d.d[2] == H && d.d[3] == W; };
     switch (c_.kind) {
-      case 0: { const int W2 = sz(in[2].dims).W; ok = ok && is(0, 64, 56, 128) && is(1, 64, 28, 64) && (W2 == 32 || W2 == 16) && is(2, 128, 14, W2) && is(3, 128, 7, W2 / 2) && (w1(W2) == 64 || (w1(W2) == 32 && W2 == 16)); break; }
-      case 1: ok = ok && (a.W == 16 || a.W == 8) && is(0, 128, 7, a.W); break;
-      case 2: ok = ok && (a.W == 32 || a.W == 16) && is(0, 128, 14, a.W); break;
-      case 3: { const int Wc = sz(in[1].dims).W; ok = ok && is(0, 64, 28, 64) && (Wc == 32 || Wc == 16) && is(1, 128, 14, Wc); break; }
-      case 4: ok = ok && is(0, 64, 56, 128) && is(1, 64, 28, 64); break;
+      case 0: { const int W2 = sz(in[2].dims).W; ok = ok && R && is(0, 64, R, 128) && is(1, 64, R / 2, 64) && (W2 == 32 || W2 == 16) && is(2, 128, R / 4, W2) && is(3, 128, R / 8, W2 / 2) && (w1(W2) == 64 || (w1(W2) == 32 && W2 == 16)); break; }
+      case 1: ok = ok && (a.W == 16 || a.W == 8) && R && is(0, 128, R / 8, a.W); break;
+      case 2: ok = ok && (a.W == 32 || a.W == 16) && R && is(0, 128, R / 4, a.W); break;
+      case 3: { const int Wc = sz(in[1].dims).W; ok = ok && R && is(0, 64, R / 2, 64) && (Wc == 32 || Wc == 16) && is(1, 128, R / 4, Wc); break; }
+      case 4: ok = ok && R && is(0, 64, R, 128) && is(1, 64, R / 2, 64); break;
       default: ok = false;
     }
     if (!ok) { fprintf(stderr, "%s: kind %d does not support input sizes N %d, %d x %d\n", NAME, c_.kind, a.N, a.H, a.W); return 1; }
+    if (R == 72 && api(a.H)->init()) { fprintf(stderr, "%s: initialisation of the kernels for 72 rows failed\n", NAME); return 1; }       // (those for 56 rows: attachToContext)
     return 0;
   }
   int32_t enqueue(PluginTensorDesc const* id, PluginTensorDesc const* od, void const* const* in, void* const* out, void* ws, cudaStream_t st) noexcept override {
-    const int k = c_.kind; const Sz a = sz(id[0].dims); const void* wt = in[n_in(k)];
+    const int k = c_.kind; const Sz a = sz(id[0].dims); const void* wt = in[n_in(k)]; const SfApi* F = api(a.H); if (!F) return 1;
     int f[MAXT]; float s[MAXT]; if (!tensors(id, od, f, s)) return 1;
     switch (k) {
-      case 0: { const int W2 = sz(id[2].dims).W; return sf_mrt(-1, in, out[0], f, f[4], s, 1.f / s[4], wt, ws, a.N, w1(W2), W2, W2 / 2, st); }
-      case 1: return sf_pyr3(in[0], out[0], nullptr, f[0], f[1], s[0], 1.f / s[1], wt, a.N, a.W, st);
-      case 2: return sf_pyr23(-1, in[0], out[0], out[1], f[0], f[1], f[2], s[0], 1.f / s[1], 1.f / s[2], wt, ws, a.N, a.W / 2, st);
-      case 3: return sf_fuse(-1, 1, in[0], in[1], out[0], f[0], f[1], f[2], s[0], s[1], 1.f / s[2], wt, ws, a.N, sz(id[1].dims).W, st);
-      case 4: return sf_fuse(-1, 0, in[0], in[1], out[0], f[0], f[1], f[2], s[0], s[1], 1.f / s[2], wt, ws, a.N, 64, st);
+      case 0: { const int W2 = sz(id[2].dims).W; return F->mrt(-1, in, out[0], f, f[4], s, 1.f / s[4], wt, ws, a.N, w1(W2), W2, W2 / 2, st); }
+      case 1: return F->pyr3(in[0], out[0], nullptr, f[0], f[1], s[0], 1.f / s[1], wt, a.N, a.W, st);
+      case 2: return F->pyr23(-1, in[0], out[0], out[1], f[0], f[1], f[2], s[0], 1.f / s[1], 1.f / s[2], wt, ws, a.N, a.W / 2, st);
+      case 3: return F->fuse(-1, 1, in[0], in[1], out[0], f[0], f[1], f[2], s[0], s[1], 1.f / s[2], wt, ws, a.N, sz(id[1].dims).W, st);
+      case 4: return F->fuse(-1, 0, in[0], in[1], out[0], f[0], f[1], f[2], s[0], s[1], 1.f / s[2], wt, ws, a.N, 64, st);
     }
     return 1;
   }

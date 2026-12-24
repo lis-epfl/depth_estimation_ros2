@@ -1,5 +1,7 @@
 # The refinement stage
 
+(Network [`f10`](f10.md) runs without this stage: it has a last stage of its own.)
+
 You need this page only if you want to change the stage or compare its weight files. On the drone leave everything at `auto`.
 
 Far away the shift between two cameras is small: about 2 pixels at 10 m. The network's usual error of 0.05 pixels is then 3 % of the distance. The refinement stage (mode `refine`) looks once more at the pictures at full

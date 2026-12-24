@@ -1,7 +1,7 @@
 # What the map builder and the planner must do
 
 The depth node only publishes clouds. Whether an obstacle ends up in the drone's map is decided by the map builder that reads them. The page holds for every network of the package; where the numbers depend on it, `f9` or `f8` is named
-([which version](../README.md#which-version-f9-f8-or-f7)).
+([which version](../README.md#which-version-f10-f9-f8-or-f7)).
 
 **For which version this page is true.** Everything here was read, measured and patched in the repository `multi_agent_pkgs` as of 24 April 2026 (commit c8e606a): the map builder `mapping_util` with voxels of 0.2 m, and the planner
 `multi_agent_planner`. **`swarm-nxt` puts a newer version on the drones**: commit abc64cc (`planner_version` in `group_vars/all`, October 2026). It was not available for these tests. A description of it speaks of voxels of 0.1 m and
@@ -192,9 +192,9 @@ On the drone a cloud is about 82 ms old when it is published: 49 ms from the cam
 - **On a desktop computer** a test of node and map builder loses about a third of the clouds (`Lookup would require extrapolation into the future`): there the cloud is ready before the pose of the motion capture arrives. On a drone the
   cloud comes later and this does not happen. `wait_for_pose: true` cures it there too: 0 of 900 clouds lost.
 - **The drone's frame can be turned against the calibration's frame.** The points are published in the frame of the calibration (the IMU: x forward, y left,
-  z up). The motion-capture body of the fleet's drones was found turned by 3 to 4 degrees against it: up to 0.27 m at 4 m. `body_from_calib`
-  (a 4 x 4 transform, [docs/calibration_and_masks.md](calibration_and_masks.md#the-frame-of-the-points)) corrects it. Better: define the motion-capture
-  body so that it agrees.
+  z up). The motion-capture body of the fleet's drones was found turned by 2.5 to 5 degrees against it: 0.2 to 0.35 m at 4 m. `body_from_calib`
+  (a 4 x 4 transform) corrects it, and [a small program measures it](calibration_and_masks.md#measure-the-turn). Better: define the motion-capture body so that it agrees.
+  The sphere around another drone needs this most: it is cut out where the motion capture says that drone is.
 
 ### Wait for the pose
 
@@ -265,3 +265,4 @@ it can: points of a covered camera no longer block the drone's own place ([how_i
 | `min_points_per_voxel: 10` | stop points come one per 0.1 m, so about 8 per voxel: they stop rays and seldom mark an obstacle by themselves (about 1 voxel per cloud) | keep 10. With 8 or less, stop points become obstacles |
 | `voxel_size: 0.2` | With 0.1 m this version of the map builder needs 10 to 16 times as long for a cloud (measured on a computer; estimate for the Orin NX: 0.4 to 0.9 s) | keep 0.2 with the map builder of April. With another size set `covered_camera_voxel` to it: with 0.1 m voxels and `covered_camera_voxel: 0.2` 1.7 % of the rays on the side of a covered camera slip through with every cloud, with 0.3 m voxels its points become a wall |
 | `swarm_frames` (default only `agent_0`) | the map builder cuts known drones out of the cloud; unknown ones are obstacles | give all drones that fly, and only those: one without a pose costs 20 ms per cloud |
+| `filter_radius` 0.45, `drone_depth_min` 0.4, `drone_depth_max` 1.2: how much is cut out around a known drone, to the sides, in front of it and behind it | smaller values keep more of a real obstacle beside a drone, but with the turned frames of today more of the drone stays as well. Moments with a false obstacle beside it (`f9`, one flight seen from both drones): 29 %, and 47 % with 0.35 for all three; with corrected frames 1 % and 3 %. With `f8`: 14 % and 25 %, corrected 1 % and 12 % | [correct the frames](calibration_and_masks.md#measure-the-turn) first; then 0.35 for all three is enough with `f9` and `f10`. **With `f8` leave these values as they are.** The planner's launch file sets `filter_radius` to a fixed number |

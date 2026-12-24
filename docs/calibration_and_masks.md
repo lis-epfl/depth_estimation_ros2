@@ -88,8 +88,32 @@ pose of the drone belongs to a frame that is turned or shifted against it (a mot
     body_from_calib: [0.99863, 0.05234, 0.0, 0.0,   -0.05234, 0.99863, 0.0, 0.0,   0.0, 0.0, 1.0, 0.0,   0.0, 0.0, 0.0, 1.0]
 ```
 
-An error of 3 to 4 degrees, as found on the fleet's drones, moves a point at 4 m by 0.21 to 0.28 m. Check the sign on the ground: put the drone at a known place in
-front of a wall and compare the wall in the cloud with its true place.
+An error of 2.5 to 5 degrees, as found on the fleet's drones, moves a point at 4 m by 0.2 to 0.35 m.
+
+### Measure the turn
+
+On the fleet's drones the motion-capture body is turned against the cameras, on each drone by another angle. An obstacle then stands beside its place in the map, and the cut that takes another drone out of the cloud sits beside that drone. **This is the main cause of false obstacles beside other drones**: with the cut of the April map builder they stand there in 29 % of the moments with `f9`, and in 1 % once the turn is corrected (one flight that both drones recorded, other drone up to 4 m away). With `f8` it falls from 14 to 1 %, with [`f10`](f10.md) from 14 to 0.4 %.
+`scripts/measure_body_turn.py` measures the turn from the clouds, while another drone flies around this one:
+
+1. Take `body_from_calib` out of the settings of this drone, if it is there, and start the depth node. This drone can stand on a table in the middle of the room.
+2. In a terminal on this drone, or on a computer that gets its clouds by cable: `ros2 run depth_estimation_ros2 measure_body_turn.py nxt6`. `nxt6` is the frame of the **other** drone on `/tf`; several are possible. (`--cloud <topic>` if the cloud has another name, `--seconds 180` for more time.)
+3. Fly the other drone around this one for two minutes: 0.7 to 4 m away, to all sides, above and below it, at least 1 m away from walls, the floor and people.
+4. The program prints the line `body_from_calib: [...]`. Write it into `config/calibration/drone_params.yaml` of this drone, start the node again and measure once more: less than 0.5 degrees must be left.
+
+It works with every network of this package. A recording of `/tf` and of the cloud does as well: play it with `ros2 bag play`. With fewer than 100 good views, or when the two halves of the measurement differ by more than 0.7 degrees, the program says `NOT SURE ENOUGH`.
+
+**It belongs to the motion capture.** With positions from an odometry that gives the frame of the calibration (the IMU), leave `body_from_calib` out.
+
+**How exact it is:** with made-up data and a known turn the error was 0.1 to 0.2 degrees. In 14 recorded flights of four drones its value lay 0.07 to 0.44 degrees from the turn measured in the pictures, once 0.76 (with 190 views). The value of one flight also served for the next one and for one five months later.
+
+**Values from recordings of the fleet.** They hold only as long as nobody has defined the motion-capture body anew or moved the cameras (on `nxt3` the pitch changed from +3.0 to +1.0 degrees between June 4 and June 23), so measure once more before you rely on them:
+
+| Drone | Recorded in 2026 on | Heading / pitch / roll | `body_from_calib` |
+|---|---|---|---|
+| `nxt1` | June 23 | +1.9 / +2.2 / +0.4 | `[0.99871, -0.03377, 0.03785, 0.012,   0.03400, 0.99941, -0.00539, 0.003,   -0.03765, 0.00667, 0.99927, 0.006,   0.0, 0.0, 0.0, 1.0]` |
+| `nxt3` | June 23, December 4 | -3.1 / +1.0 / -1.8 | `[0.99835, 0.05401, 0.01955, 0.035,   -0.05457, 0.99807, 0.02968, -0.039,   -0.01791, -0.03070, 0.99937, -0.001,   0.0, 0.0, 0.0, 1.0]` |
+| `nxt6` | June 23, December 4 | -1.4 / +0.7 / -3.5 | `[0.99963, 0.02334, 0.01382, -0.007,   -0.02415, 0.99783, 0.06122, 0.049,   -0.01236, -0.06153, 0.99803, -0.005,   0.0, 0.0, 0.0, 1.0]` |
+| `nxt10` | June 3 and 4 | -0.5 / +1.6 / -1.9 | `[0.99958, 0.00730, 0.02810, 0.012,   -0.00824, 0.99941, 0.03330, -0.012,   -0.02784, -0.03351, 0.99905, 0.000,   0.0, 0.0, 0.0, 1.0]` |
 
 ## Lens terms
 
@@ -170,6 +194,6 @@ depth_estimation_node:
     range_max: 20.0
 ```
 
-- An entry here **wins over the launch argument** of the same name. `network: "f9"` selects the new version for this drone, for good ([which version](../README.md#which-version-f9-f8-or-f7)). Do not put `safe_cloud`, `depth_mode`, `columns` or `fast_engine` here unless you mean it for good.
+- An entry here **wins over the launch argument** of the same name. `network: "f9"` selects the new version for this drone, for good ([which version](../README.md#which-version-f10-f9-f8-or-f7)). Do not put `safe_cloud`, `depth_mode`, `columns` or `fast_engine` here unless you mean it for good.
 - Write a decimal point where the default has one: `columns: 2` or `range_max: 20` stops the node, `2.0` and `20.0` are right.
 - With `colcon build --symlink-install` the launch files find this file in the source folder without a new build; without that option build again after adding it.

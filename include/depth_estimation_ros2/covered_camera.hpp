@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "depth_estimation_ros2/rig_calibration.hpp"
+#include "depth_estimation_ros2/sure_or_safe.hpp"
 #include "depth_estimation_ros2/view_cones.hpp"
 
 namespace depth_estimation {
@@ -140,7 +141,8 @@ class CoveredCamera {
   int second(int pair) const { return second_[pair]; }
 
   // The state [4, kWinH, kWinW] of a set without the readings that the black cameras and the weak pairs do not give (valid until the next call). q, state, trust: the pipeline's output.
-  const uint8_t* State(const float* q, const uint8_t* state, const float* trust, unsigned black, unsigned weak = 0) {
+  // sure_rule: an uncertain pixel gives a stop at its safe value (sure_or_safe.hpp), so that is what must not come close: with the keep points it would fill a voxel and mark it.
+  const uint8_t* State(const float* q, const uint8_t* state, const float* trust, unsigned black, unsigned weak = 0, bool sure_rule = false) {
     if (!black && !weak) return state;
     const int H = f7::kWinH, W = f7::kWinW;
     const float near_q = static_cast<float>(f7::kK / kNear), close_q = static_cast<float>(f7::kK / kClose);
@@ -153,8 +155,9 @@ class CoveredCamera {
         for (int r = 0; r < H; ++r) {
           const size_t i = (static_cast<size_t>(k) * H + r) * W + c;
           const bool sure = state[i] == 1 && trust[i] >= kTrust;
-          if (side && (pair || !sure || !(q[i] <= near_q))) state_[i] = 0;
-          if (few && !(q[i] <= (sure ? close_q : near_q))) state_[i] = 0;
+          const float at = sure || !sure_rule ? q[i] : q[i] / SafeRatio(state[i], trust[i]);
+          if (side && (pair || !sure || !(at <= near_q))) state_[i] = 0;
+          if (few && !(at <= (sure ? close_q : near_q))) state_[i] = 0;
         }
       }
     return state_.data();

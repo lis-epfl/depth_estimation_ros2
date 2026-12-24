@@ -1,4 +1,4 @@
-// Launches of the 1 x 1 branch of the refiner's residual blocks (tail_skip_branch.cuh), levels 0 (56 x 128) and 1 (28 x 64) of the U-Net
+// Launches of the 1 x 1 branch of the refiner's residual blocks (tail_skip_branch.cuh), levels 0 (ROWS0 x 128) and 1 (ROWS1 x 64) of the U-Net
 #include "tail_skip_branch.cuh"
 #include "tail.h"
 using namespace sa;
@@ -21,9 +21,9 @@ template <int H, int W> int run_(const void* x, const void* y, void* o, void* op
   return static_cast<int>(cudaGetLastError());
 }
 }  // namespace
-int st_skip_init() { const int e = init_<56, 128>(); return e ? e : init_<28, 64>(); }
+int st_skip_init() { const int e = init_<ROWS0, 128>(); return e ? e : init_<ROWS1, 64>(); }
 int st_skip_weight_bytes() { return SB::END * 512; }
-size_t st_skip_workspace_bytes(int N, int H) { return static_cast<size_t>(N) * H * (H == 56 ? 128 : 64) * 128 + 512; }
+size_t st_skip_workspace_bytes(int N, int H) { return static_cast<size_t>(N) * H * (H == ROWS0 ? 128 : 64) * 128 + 512; }
 extern "C" int st_skip(const void* x, const void* y, void* o, void* op, int f, float sx, float sy, float so, float sp, const void* wt, void* ws, int N, int H, int sms, cudaStream_t st) {
-  return H == 56 ? run_<56, 128>(x, y, o, op, f, sx, sy, so, sp, static_cast<const uint4*>(wt), static_cast<char*>(ws), N, sms, st) : run_<28, 64>(x, y, o, op, f, sx, sy, so, sp, static_cast<const uint4*>(wt), static_cast<char*>(ws), N, sms, st);
+  return H == ROWS0 ? run_<ROWS0, 128>(x, y, o, op, f, sx, sy, so, sp, static_cast<const uint4*>(wt), static_cast<char*>(ws), N, sms, st) : run_<ROWS1, 64>(x, y, o, op, f, sx, sy, so, sp, static_cast<const uint4*>(wt), static_cast<char*>(ws), N, sms, st);
 }

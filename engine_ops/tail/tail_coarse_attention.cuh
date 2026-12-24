@@ -1,7 +1,7 @@
-// The two attention blocks of the refiner's coarsest level (enc3s.0, dec3s.0: N images x 7 x 16 cells, 256 channels, 8 heads of 32)
+// The two attention blocks of the refiner's coarsest level (enc3s.0, dec3s.0: N images x 7 (9) x 16 cells, 256 channels, 8 heads of 32)
 //   x += Wp softmax(q k^T / sqrt 32) v,  q, k, v = Wq, Wk, Wv LN(x) (+ bv);        x += W2 relu(W1 LN(x) + b1) + b2            (LN: no weights, eps 1e-5)
 // Launches per block:  k_l3a  attention: ONE THREAD BLOCK PER IMAGE AND HALF OF THE HEADS (4 images = the 8 SMs of the board): keys and values never leave its shared memory; its
-//                             part of the projection goes to memory (fp16), k_l3f adds the two parts. Warps 0 - 6 = the 7 rows of 16 cells.
+//                             part of the projection goes to memory (fp16), k_l3f adds the two parts. Warps 0 - 6 (8) = the rows of 16 cells.
 //                      k_l3f  feed-forward: one warp = one row of an image.
 // x between the launches: s8 (C/32) with one step per cell. The layer norm needs no 8-bit form of its own: with x = s q the exact int32 sums W q give
 //   W LN(x) = (W q) rs + (row sums of W) mrs,   rs = s / sqrt(var x + eps),  mrs = - mean(q) rs.       Channel order of tokens and hidden layers: tail_tokens.h
@@ -27,9 +27,15 @@ DFI Cells cell_steps(half2 m0, half2 m1, float xmin) {
   return r;
 }
 
-constexpr int L3H = 7, L3N = 112;
-// k_l3a: constants {k[2], row sum[2]} of Wq, Wk, Wv (16 blocks of outputs each) | bv | k of Wp (32 blocks) | Wq | Wk | Wv | Wp (over Wq in shared memory) || keys, values
-struct LA { static constexpr int CQ = 0, CK = 2, CV = 4, BV = 6, CP = 7, WC = 9, WQ = WC, WK = WQ + 64, WV = WK + 64, WP = WV + 64, END = WP + 64, KS = ST_SHARED_GROUPS(WC + 8, WP), VS = KS + 56, SH = VS + 56; };
+constexpr int L3H = ROWS3, L3N = 16 * L3H, L3G = 2 * L3H, L3T = 32 * (L3H > 8 ? L3H : 8);       // rows (one warp each), cells, half rows (groups of 8 cells)
+constexpr size_t L3S = (static_cast<size_t>(L3N) * 4 + 511) & ~static_cast<size_t>(511);        // bytes of an image's steps (a float per cell): 112 cells fit into 512, 144 do not
+#if ROWS_ARE_72 && !defined(ST_STAGE)
+constexpr bool L3_OVER = true;        // 144 cells need more shared memory than an Orin gives a block (160 KB): the keys take the place of the weights of the values
+#else
+constexpr bool L3_OVER = false;
+#endif
+// k_l3a: constants {k[2], row sum[2]} of Wq, Wk, Wv (16 blocks of outputs each) | bv | k of Wp (32 blocks) | Wq | Wk | Wv | Wp (over Wq in shared memory) || keys, values        (other GPUs than an Orin: behind the constants the staging area, one group for EVERY warp, 7 or 9 rows)
+struct LA { static constexpr int CQ = 0, CK = 2, CV = 4, BV = 6, CP = 7, WC = 9, WQ = WC, WK = WQ + 64, WV = WK + 64, WP = WV + 64, END = WP + 64, KS = L3_OVER ? WV : ST_SHARED_GROUPS(WC + L3T / 32, WP), VS = KS + 4 * L3G, SH = VS + 4 * L3G; };
 // k_l3f: constants {k[2], row sum[2]} of W1, b1, {k[2], b2[2]} of W2 | W1 | W2
 struct LF { static constexpr int C1 = 0, B1 = 4, C2 = 6, WC = 10, W1 = WC, W2 = W1 + 128, END = W2 + 128; };
 
@@ -52,21 +58,32 @@ DFI void lnprod(const uint32_t (&a)[1][8][4], WA w, uint32_t kc, uint32_t kb, in
   }
 }
 template <int D>
-__global__ __launch_bounds__(256, 1) void k_l3a(const char* x, const float* st, float sx_, uint4* part, const uint4* wt) {
+__global__ __launch_bounds__(L3T, 1) void k_l3a(const char* x, const float* st, float sx_, uint4* part, const uint4* wt) {
   extern __shared__ __align__(16) uint4 sh[]; const int t = threadIdx.x & 31, w = threadIdx.x >> 5, j = t & 3, r = t >> 2, img = blockIdx.x >> 1; wt += (blockIdx.x & 1) * LA::END * 32;
-  for (int g = w; g < ST_SHARED_GROUPS(LA::WC, LA::WP); g += 8) sh[g * 32 + t] = ldw(wt + g * 32 + t);
+  for (int g = w; (L3H <= 8 || w < 8) && g < ST_SHARED_GROUPS(LA::WC, LA::WP); g += 8) sh[g * 32 + t] = ldw(wt + g * 32 + t);
   __syncthreads();
   const WA wa = ST_WADDR(wt, sh, LA::WC); const uint32_t s0 = static_cast<uint32_t>(__cvta_generic_to_shared(sh)), k4a = s0 + 16 * j, k2a = s0 + 8 * j;
   uint2* ks = reinterpret_cast<uint2*>(sh + LA::KS * 32) + t; uint32_t* vs = reinterpret_cast<uint32_t*>(sh + LA::VS * 32) + t; uint32_t q[16][2];
 #ifndef ST_STAGE
-  uint4 pw[8]; UNROLL for (int i = 0; i < 8; ++i) pw[i] = ldwv(wt + (LA::WP + w + 8 * i) * 32 + t);
+  uint4 pw[8]; if (L3H <= 8 || w < 8) { UNROLL for (int i = 0; i < 8; ++i) pw[i] = ldwv(wt + (LA::WP + w + 8 * i) * 32 + t); }
 #endif
   if (w < L3H) {
     uint32_t a[1][8][4]; const char* p = Word<I8C32>::template at<32>(x, img, L3N, w * 16 + r, j); float s[2], rs[2], mrs[2];
     UNROLL for (int k = 0; k < 16; ++k) UNROLL for (int hf = 0; hf < 2; ++hf) a[0][k >> 1][2 * (k & 1) + hf] = ldgw(p + hf * 256 + Word<I8C32>::off(k, L3N));
     UNROLL for (int hf = 0; hf < 2; ++hf) s[hf] = st ? st[img * L3N + w * 16 + r + 8 * hf] : sx_;
     ln_cells(a, s, rs, mrs);
-    CHUNKS for (int ch = 0; ch < 2; ++ch) {
+    if constexpr (L3_OVER) {                                             // values first; when every warp has them, their weights make room for the keys
+      static_assert(!L3_OVER || (L3H == 9 && LA::VS >= LA::WP), "every warp has a row of cells; the values do not touch their own weights");
+      CHUNKS for (int ch = 0; ch < 2; ++ch) {
+        uint32_t y[8][2]; lnprod<true, 8>(a, wa + LA::WV * 512, k4a + LA::CV * 512, k2a + LA::BV * 512, ch * 8, rs, mrs, y);
+        UNROLL for (int hf = 0; hf < 2; ++hf) UNROLL for (int n = 0; n < 8; ++n) vs[((2 * w + hf) * 16 + ch * 8 + n) * 32] = y[n][hf];
+      }
+      __syncthreads();
+      CHUNKS for (int ch = 0; ch < 2; ++ch) {
+        uint32_t y[8][2]; lnprod<false, 8>(a, wa + LA::WK * 512, k4a + LA::CK * 512, 0u, ch * 8, rs, mrs, y);
+        UNROLL for (int hf = 0; hf < 2; ++hf) UNROLL for (int n = 0; n < 4; ++n) ks[((2 * w + hf) * 8 + ch * 4 + n) * 32] = make_uint2(y[2 * n][hf], y[2 * n + 1][hf]);
+      }
+    } else CHUNKS for (int ch = 0; ch < 2; ++ch) {
       uint32_t y[8][2];
       lnprod<false, 8>(a, wa + LA::WK * 512, k4a + LA::CK * 512, 0u, ch * 8, rs, mrs, y);
       UNROLL for (int hf = 0; hf < 2; ++hf) UNROLL for (int n = 0; n < 4; ++n) ks[((2 * w + hf) * 8 + ch * 4 + n) * 32] = make_uint2(y[2 * n][hf], y[2 * n + 1][hf]);
@@ -80,7 +97,7 @@ __global__ __launch_bounds__(256, 1) void k_l3a(const char* x, const float* st, 
   }
   __syncthreads();
 #ifndef ST_STAGE
-  UNROLL for (int i = 0; i < 8; ++i) sh[(LA::WQ + w + 8 * i) * 32 + t] = pw[i];
+  if (L3H <= 8 || w < 8) { UNROLL for (int i = 0; i < 8; ++i) sh[(LA::WQ + w + 8 * i) * 32 + t] = pw[i]; }
   __syncthreads(); const WA wp = wa + LA::WQ * 512;
 #else
   const WA wp = wa + LA::WP * 512;
@@ -88,16 +105,16 @@ __global__ __launch_bounds__(256, 1) void k_l3a(const char* x, const float* st, 
   if (w >= L3H) return;
   constexpr float sc = 0.17677669529663687f * 1.4426950408889634f; const uint32_t va = s0 + LA::VS * 512 + (((t >> 3) & 1) * 16 + (t >> 4)) * 128 + (t & 7) * 16; uint32_t o[16][2]; half2 m[2] = {h2(0u), h2(0u)};
   CHUNKS for (int hd = 0; hd < 4; ++hd) {
-    float e[14][4]; UNROLL for (int n = 0; n < 14; ++n) e[n][0] = e[n][1] = e[n][2] = e[n][3] = 0.f;
-    UNROLL for (int kk = 0; kk < 2; ++kk) UNROLL for (int n = 0; n < 14; ++n) { const uint2 b = ks[(n * 8 + hd * 2 + kk) * 32]; mma(e[n], q[2 * kk][0], q[2 * kk][1], q[2 * kk + 1][0], q[2 * kk + 1][1], b.x, b.y); }
-    uint32_t pr[14][2]; float is[2];
+    float e[L3G][4]; UNROLL for (int n = 0; n < L3G; ++n) e[n][0] = e[n][1] = e[n][2] = e[n][3] = 0.f;
+    UNROLL for (int kk = 0; kk < 2; ++kk) UNROLL for (int n = 0; n < L3G; ++n) { const uint2 b = ks[(n * 8 + hd * 2 + kk) * 32]; mma(e[n], q[2 * kk][0], q[2 * kk][1], q[2 * kk + 1][0], q[2 * kk + 1][1], b.x, b.y); }
+    uint32_t pr[L3G][2]; float is[2];
     UNROLL for (int hf = 0; hf < 2; ++hf) {
-      float mx = -3e38f, sum = 0.f; UNROLL for (int n = 0; n < 14; ++n) mx = fmaxf(mx, fmaxf(e[n][2 * hf], e[n][2 * hf + 1])); mx = quad_max(mx) * -sc;
-      UNROLL for (int n = 0; n < 14; ++n) { const float u = ex2(fmaf(e[n][2 * hf], sc, mx)), v = ex2(fmaf(e[n][2 * hf + 1], sc, mx)); sum += u + v; pr[n][hf] = pk(u, v); }
+      float mx = -3e38f, sum = 0.f; UNROLL for (int n = 0; n < L3G; ++n) mx = fmaxf(mx, fmaxf(e[n][2 * hf], e[n][2 * hf + 1])); mx = quad_max(mx) * -sc;
+      UNROLL for (int n = 0; n < L3G; ++n) { const float u = ex2(fmaf(e[n][2 * hf], sc, mx)), v = ex2(fmaf(e[n][2 * hf + 1], sc, mx)); sum += u + v; pr[n][hf] = pk(u, v); }
       is[hf] = rcp(quad_sum(sum));
     }
     float f[4][4]; UNROLL for (int n = 0; n < 4; ++n) f[n][0] = f[n][1] = f[n][2] = f[n][3] = 0.f;
-    UNROLL for (int kk = 0; kk < 7; ++kk) UNROLL for (int n = 0; n < 4; n += 2) {
+    UNROLL for (int kk = 0; kk < L3H; ++kk) UNROLL for (int n = 0; n < 4; n += 2) {
       uint32_t b0, b1, b2, b3; ldm4t(b0, b1, b2, b3, va + (2 * kk * 16 + hd * 4 + n) * 128);
       mma(f[n], pr[2 * kk][0], pr[2 * kk][1], pr[2 * kk + 1][0], pr[2 * kk + 1][1], b0, b1); mma(f[n + 1], pr[2 * kk][0], pr[2 * kk][1], pr[2 * kk + 1][0], pr[2 * kk + 1][1], b2, b3);
     }

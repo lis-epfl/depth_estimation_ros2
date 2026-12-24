@@ -5,9 +5,10 @@
 The node takes one picture of each of the four cameras (a *set*), measures the distances all the way around the drone and publishes the
 result as **one point cloud**. It needs no laser and no pose. The fleet's map builder reads the cloud, and the planner reads the map.
 
-**The package holds three versions, and one flag selects the one that runs** ([how](#which-version-f9-f8-or-f7)). The default is `f8`. The newest is **`f9`** (`network:=f9`): up to 30 instead of 15 clouds per second
-and fewer gaps near the drone. **`f9` has not flown yet.** It was tested on recordings and on the bench ([what was tested](docs/verification.md)). **These pages describe `f9`** and say where the others differ. Read
-[Before you fly](#before-you-fly) first.
+**The package holds four versions, and one flag selects the one that runs** ([how](#which-version-f10-f9-f8-or-f7)). **The default is `f10` since 2026-12-24**: it measures small things in the air, above all other drones, at their right distance, and gives up to 25 clouds per second
+([its page](docs/f10.md)). **`f9`** (`network:=f9`) gives up to 30 clouds per second. **Neither of the two has flown yet.** They were tested on recordings and on the bench ([what was tested](docs/verification.md)).
+**`f8`** (`network:=f8`) is the version that has flown, the default until then: 15 clouds per second. **These pages describe `f9`** and say where `f8` and `f7` differ; what is different with `f10`
+stands in [docs/f10.md](docs/f10.md). Read [Before you fly](#before-you-fly) first.
 
 - **View:** all the way around; from about 42 degrees below to 58 degrees above the horizon, 10 degrees more in the middle of each
   camera's view. Straight up and straight down it is blind.
@@ -20,19 +21,20 @@ and fewer gaps near the drone. **`f9` has not flown yet.** It was tested on reco
 - **No point does not mean free.** Where the node cannot tell, there may be no point. A map builder that clears such directions needs
   the settings below.
 
-## Which version: f9, f8 or f7
+## Which version: f10, f9, f8 or f7
 
-| | `f9`, of 2026-12-23 | `f8`, of 2026-12-21: **the default** | `f7`, the first one |
-|---|---|---|---|
-| Choose it when | you want to try the new version, on one drone first | nothing shall change yet | you repeat old results |
-| GPU time per set, Orin NX at 612 MHz | 23.9 ms | 66.8 ms | 38.4 ms |
-| Clouds per second | 15; 30 with a repaired map builder that keeps up | 15 | 25 |
-| Near surfaces that are missed †: recorded flights / obstacles drawn into them / wires drawn into them | 1.5 / 1.6 / 13.3 % | 2.6 / 12.5 / 37.1 % | not measured |
-| Free space that ends too early ‡: flights / rooms with blank walls | 9.9 / 22.6 % | 8.6 / 15.7 % | not measured |
-| Flight past a tall white box: sets (of 117) in which the map builder would look through it | 0 | 0 | 53 |
-| Cloud rule, covered cameras noticed, the drone's own body mask | yes | no | no |
+| | `f10`, of 2026-12-24: **the default** | `f9`, of 2026-12-23 | `f8`, of 2026-12-21: the default until 2026-12-24 | `f7`, the first one |
+|---|---|---|---|---|
+| Choose it when | nothing else is set. It has not flown yet: first flights as in [Before you fly](#before-you-fly), item 10 | you want 30 clouds per second | you want the version that has flown | you repeat old results |
+| GPU time per set, Orin NX at 612 MHz | 34.6 ms | 23.9 ms | 66.8 ms | 38.4 ms |
+| Clouds per second | [25](docs/f10.md#the-default-and-how-to-go-back) with a repaired map builder that keeps up, else 15 | 15; 30 with a repaired map builder that keeps up | 15 | 25 |
+| Near surfaces that are missed †: recorded flights / obstacles drawn into them / wires drawn into them | 0.6 / 0.3 / 5.3 % | 1.5 / 1.6 / 13.3 % | 2.6 / 12.5 / 37.1 % | not measured |
+| Free space that ends too early ‡: flights / rooms with blank walls | 22.6 / 36.2 % (in the same test `f9`: 10.4 / 22.8) | 9.9 / 22.6 % | 8.6 / 15.7 % | not measured |
+| Flight past a tall white box: sets (of 117) in which the map builder would look through it | 0 | 0 | 0 | 53 |
+| Views of another drone with a false obstacle outside a 0.35 m sphere, up to 5 m § | 5.7 % (2.4) | 18.3 % (3.2) | 35.4 % (2.0) | not measured |
+| Cloud rule, covered cameras noticed, the drone's own body mask | yes, with a cloud rule of its own | yes | no | no |
 
-† Share of the directions to a surface inside 4 m that have no point, or one behind the surface. ‡ Here `f8` is better: `f9` keeps the drone farther away from some things than necessary. [All numbers](docs/performance.md).
+† Share of the directions to a surface inside 4 m that have no point, or one behind the surface. ‡ Here `f8` is better: `f9` keeps the drone farther away from some things than necessary. [All numbers](docs/performance.md). § In brackets: the same without a drone there. This holds when the drone's frame agrees with its cameras; with the frames of the fleet as they are it is 16.1, 44.1 and 43.0 % ([measure and correct it](docs/calibration_and_masks.md#measure-the-turn)).
 
 **For one start**, on the command line:
 
@@ -98,8 +100,8 @@ uncertain readings behind it stay in the cloud (item 7).
    map builder throws a part of the clouds away, because it has no pose for them yet.
    - **Does the pose come from the onboard odometry instead of the motion capture? Then write `wait_for_pose: true` into `config/calibration/drone_params.yaml`** (it is no launch argument). That pose arrives after the cloud, and the map builder throws most clouds away:
      361 of 450 in a test (at the pace of `f8`: 2). With this setting the node holds a cloud until its pose has come, 0.2 s at most: 0 of 450 lost in the same test, 1 of 180 on a busy computer. Check on the ground: the log must say `wait_for_pose: the poses of 'nxt3' come` and no warning after it, and every cloud must give a map (`ros2 topic hz`, item 2). It has not flown yet. Leave it off with the motion capture ([why, and what it cannot do](docs/map_builder.md#wait-for-the-pose)).
-   - **The motion-capture body must be aligned with the calibration.** On the fleet's drones it was turned by 3 to 4 degrees: an obstacle 4 m away then stands up to 0.27 m beside its place in the map. Correct the body in the
-     motion-capture software, or set `body_from_calib` ([more](docs/map_builder.md#the-pose)).
+   - **The motion-capture body must be aligned with the calibration.** On the fleet's drones it was turned by 2.5 to 5 degrees: an obstacle 4 m away then stands 0.2 to 0.35 m beside its place in the map, and the cut that takes another drone out of the cloud sits beside that drone: **the main cause of false obstacles beside other drones** (`f9`: 29 % of the moments, 1 % when corrected).
+     Correct the body in the motion-capture software, or set `body_from_calib`: [measure it in two minutes](docs/calibration_and_masks.md#measure-the-turn) with a second drone.
 
 6. **Wait for the start, then look at the cloud.** The log must say `Network: f9`, `Fast engine: self-test passed`, `Safe cloud: ...` and `Ready`, then every 5 seconds the rate, the good line of the calibration (item 1), and, with the default `max_rate`, a line `Map builder /map_builder_node_...` (item 2; `it is gone` means that none is there); nowhere `NO MAP`. For
    up to 2 seconds after their start the cameras send white, black or grey pictures. Then put the drone on a table and let somebody walk around it at 1 to 2 m: the
@@ -131,7 +133,7 @@ uncertain readings behind it stay in the cloud (item 7).
 
    Numbers and conditions: [docs/limits.md](docs/limits.md). An option for thin wires, [the second look](docs/how_it_works.md#the-second-look), is off by default: it was never tried with a real wire.
 
-10. **`f9` was tested on recordings and on the bench, not in flight.** Try it on one drone first (`network: "f9"` in the settings file of that drone). Make the first flights slow, in a large room, with a pilot who can take
+10. **`f10`, the default, and `f9` were tested on recordings and on the bench, not in flight.** Fly one drone first, and keep the others on the version that has flown: `network: "f8"` in the settings file of each of them. Make the first flights slow, in a large room, with a pilot who can take
     over. What was tested and what was not: [docs/verification.md](docs/verification.md). (The numbers of this list for covered and fogged lenses and for steep plain ceilings were measured with the network before its last training.)
 
 ## Install
@@ -213,7 +215,7 @@ The first line must be exactly this one, otherwise nothing in the file has an ef
 
 | Setting | Where | Default | What it does |
 |---|---|---|---|
-| `network` | launch, file | `f8` | **which version runs**: `f9`, `f8` or `f7` ([above](#which-version-f9-f8-or-f7)). Defaults that say "`f9`:" hold with `f9` only |
+| `network` | launch, file | `f10` | **which version runs**: `f10`, `f9`, `f8` or `f7` ([above](#which-version-f10-f9-f8-or-f7)). Defaults that say "`f9`:" hold with `f9` and `f10` only |
 | `pointcloud_frame_id` | launch | `drone_centroid` | name of the drone's frame in the transform tree: **set it to the drone's name** |
 | `calibration_file` | launch | found by itself | the camera calibration of this drone: first `config/calibration/`, then `~/vio_calib/current/` |
 | `body_mask` | launch | `auto` | what hides the drone's own parts: `own` = the drone's own mask or none; a name or a path = that mask. `auto` = `own` with `f9`, the common mask `fleet` with `f8` and `f7` |
@@ -267,6 +269,7 @@ Fewer clouds than expected: is the GPU clock at 612 MHz while the node runs (`ca
 | How fast, how accurate | [docs/performance.md](docs/performance.md) |
 | How it works: network, cloud rule, covered camera, modes | [docs/how_it_works.md](docs/how_it_works.md) |
 | Engines: build, check, other computers | [docs/engines.md](docs/engines.md) |
+| Network `f10`: what is different | [docs/f10.md](docs/f10.md) |
 | The refinement stage and its files | [docs/refinement.md](docs/refinement.md) |
 | Tools: offline runs, obstacle check, masks | [docs/tools.md](docs/tools.md) |
 | What was tested, what was not | [docs/verification.md](docs/verification.md) |

@@ -4,7 +4,7 @@ Four cameras in one level plane, about 15 cm apart, look for the same thing in t
 a mirrored room is measured wrongly or not at all. This page says how often, and what helps.
 
 **Open** means: in this direction the finished cloud holds no point, or a point behind the object. A map builder clears such a direction. All shares are for
-distances up to 4 m. All numbers are for network `f9` ([which version](../README.md#which-version-f9-f8-or-f7)), unless `f8`, the default, is named. Rows without a mark: its final weights. Rows with † were measured with `f9` before its last training, and not repeated.
+distances up to 4 m. All numbers are for network `f9` ([which version](../README.md#which-version-f10-f9-f8-or-f7)), unless `f8` is named. Rows without a mark: its final weights. Rows with † were measured with `f9` before its last training, and not repeated.
 
 ## Level bars and cables
 

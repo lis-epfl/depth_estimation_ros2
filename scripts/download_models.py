@@ -3,22 +3,23 @@
 
 1. Checks the network files in models/ (they are part of the repository; a missing file is fetched from the GitHub release).
 2. Provides the TensorRT engines if they do not exist yet:
-     models/f9_b224_s2d_c20_ops.plan network f9 (network:=f9, modes f7 and refine): the FAST engine, at twice the column rate with the package's own
-                                     kernels. It needs the kernel library that `colcon build` makes: docs/engines.md
+     models/f10_b224_s2d_c20_ops.plan network f10 (network:=f10): the newest, a FAST engine, at twice the column rate with the package's own kernels.
+                                     It needs the kernel library that `colcon build` makes: docs/engines.md
+     models/f9_b224_s2d_c20_ops.plan network f9 (network:=f9, modes f7 and refine): the fast engine of 2026-12-23
      models/f9_b224_s2d_c20_look_ops.plan     f9 for five picture pairs (node parameter second_look, off by default); only where the package ships one
-     models/f8_b224_s2d_c20.plan     network f8 at twice the column rate, what the node loads by default (modes f7, refine); it also takes over where f9 cannot run
+     models/f8_b224_s2d_c20.plan     network f8 at twice the column rate (modes f7, refine): what the node loads with network f8, and where f10 (the default) or f9 cannot run
      models/f8_b224_s2d.plan         f8 at the standard column rate (columns:=1: 25 clouds per second on an Orin NX at 612 MHz)
      models/f8_b224_s2d_t6s.plan     f8, depth mode refine4 (the round-27 "t6s" INT8 scope)
      models/f7_b224_s2d.plan, models/f7_b224_s2d_t6s.plan     the same for network f7 (network:=f7)
    - on a Jetson Orin with TensorRT 10.3 (JetPack 6.x): the engines shipped in models/ (built on an Orin NX; the engines the published
      accuracy and timing were measured with), after checking that they load;
    - otherwise: built for this GPU by scripts/build_engine.py (several minutes each).
-   The engine of f9 can only be load-checked or built once the package is built: run this script before `colcon build` as always (it installs
-   the shipped one on an Orin), and once more afterwards to check it, or to build it on another machine.
+   The engines of f9 and f10 can only be load-checked or built once the package is built: run this script before `colcon build` as always (it installs
+   the shipped ones on an Orin), and once more afterwards to check them, or to build them on another machine.
 
-    python3 scripts/download_models.py [--precision mixed|fp16] [--no-engine] [--build] [--engines default,t6s] [--networks f9,f8,f7] [--columns 2]
+    python3 scripts/download_models.py [--precision mixed|fp16] [--no-engine] [--build] [--engines default,t6s] [--networks f10,f9,f8,f7] [--columns 2]
     (--build: never use the shipped engines; --engines: which of the two scopes to provide, default both; --networks: for which
-    networks, default all: f9 = the newest, f8 = the default network, f7 = the first one, selected with the launch argument `network`;
+    networks, default all: f10 = the node's default, f9, f8 = the one that takes over where f10 or f9 cannot run, f7 = the first one, selected with the launch argument `network`;
     --columns: the finer-column engines to provide as well, for the networks that have weights of that view (f8 at 2, the default
     setting of the node; "" = none))"""
 import argparse
@@ -51,10 +52,11 @@ def engine_loads(path, width=144):
 
 
 def fast_loads(path, pairs=4):
-    """the fast engine loads (its kernel library is loaded already) and has the size the node expects; pairs: 5 = the one with the second look"""
+    """the fast engine loads (its kernel library is loaded already) and has the size the node expects; pairs: 5 = f9's with the second look"""
+    size = (176, 72, 128) if os.path.basename(path).startswith('f10_') else (64, 56, 128)      # what the last layer gives: per value and pixel, in cells of 8 x 8 pixels
     import tensorrt as trt
     eng = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(open(path, 'rb').read())
-    return eng is not None and tuple(eng.get_tensor_shape('output_logit')) == (pairs, 64, 56, 128)
+    return eng is not None and tuple(eng.get_tensor_shape('output_logit')) == (pairs,) + size
 
 
 def install(shipped, plan, note):
@@ -69,21 +71,22 @@ def install(shipped, plan, note):
     os.replace(plan + '.tmp', plan)
 
 
-def provide_fast(build):
-    """network f9 = the fast engine (round 37). Never fatal: without it the node runs f8 (and says so)."""
+def provide_fast(net, build):
+    """networks f9 and f10 = the fast engines (rounds 37 and 39). Never fatal: without them the node runs f8 (and says so)."""
+    BE.FAST = BE.FASTS[net]
     try:
-        try_fast(build)
+        try_fast(net, build)
     except Exception as ex:  # noqa: BLE001  (a full or read-only disk, a damaged file ...: the standard engines must be provided all the same)
-        print(f'WARNING: the engine of network f9 could not be provided ({type(ex).__name__}: {ex}); with network:=f9 the node runs f8 instead (about 15 clouds per second on an Orin NX at 612 MHz)')
+        print(f'WARNING: the engine of network {net} could not be provided ({type(ex).__name__}: {ex}); with network:={net} the node runs f8 instead (about 15 clouds per second on an Orin NX at 612 MHz)')
 
 
-def try_fast(build):
+def try_fast(net, build):
     """models/<BE.FAST>.plan"""
     import tensorrt as trt
-    later = 'until then the node runs f8 instead with network:=f9 (about 15 clouds per second on an Orin NX at 612 MHz)'
+    later = f'until then the node runs f8 instead with network:={net} (about 15 clouds per second on an Orin NX at 612 MHz)'
     m = BE.manifest()
     if not m:
-        print(f'WARNING: models/{BE.FAST}.json is missing or damaged: no engine for network f9. Restore it from the repository; {later}')
+        print(f'WARNING: models/{BE.FAST}.json is missing or damaged: no engine for network {net}. Restore it from the repository; {later}')
         return
     plan = os.path.join(BE.MODELS, BE.FAST + '.plan')
     note = plan + '.json'                                # what the installed engine is: written here for a shipped one, by build_engine.py for a built one
@@ -95,7 +98,7 @@ def try_fast(build):
         sound[f] = os.path.exists(p) and BE.md5(p) == want
         if not sound[f]:
             print(f'WARNING: models/{f} is ' + ('not the released file' if os.path.exists(p) else 'missing')
-                  + ('; the node cannot run network f9 without it: restore it from the repository' if f.endswith('.stm') else ''))
+                  + (f'; the node cannot run network {net} without it: restore it from the repository' if f.endswith(('.stm', '.aln')) else ''))
     lib, version = BE.load_ops()
     if lib and version != m['kernels']:                  # after an update of the package: the library of the last build is still there
         print(f'note: the kernel library {lib} is of another state of the package ({version}; the files in models/ belong to {m["kernels"]}): colcon build replaces it')
@@ -124,20 +127,21 @@ def try_fast(build):
             return
         print(f'the shipped Orin engine {ship} does not load here: building one')
     if not all(ok for f, ok in sound.items() if f != ship):
-        print(f'WARNING: the engine of network f9 cannot be built from damaged files; {later}')
+        print(f'WARNING: the engine of network {net} cannot be built from damaged files; {later}')
         return
     if not lib:
-        print(f'note: no engine for network f9 yet: {version}. Then run this script again; {later}')
+        print(f'note: no engine for network {net} yet: {version}. Then run this script again; {later}')
         return
     try:
-        BE.main(['--network', 'f9', '--timing-cache', os.path.join(BE.MODELS, BE.NAME + '.timing.cache')])
+        BE.main(['--network', net, '--timing-cache', os.path.join(BE.MODELS, BE.NAME + '.timing.cache')])
     except SystemExit as ex:
-        print((f'{ex}\n' if isinstance(ex.code, str) else '') + f'WARNING: the engine of network f9 was not built; {later}')
+        print((f'{ex}\n' if isinstance(ex.code, str) else '') + f'WARNING: the engine of network {net} was not built; {later}')
 
 
 def provide_look():
     """the engine of the second look (five pairs per run; node parameter second_look, off by default). Only a shipped one is installed here: its first build
     on an Orin takes half an hour and more (build_engine.py --network f9 --second-look). Never fatal: without it the node says so and flies without the second look."""
+    BE.FAST = BE.FASTS['f9']
     look = BE.FAST.replace('_ops', '_look_ops')
     plan, ship = os.path.join(BE.MODELS, look + '.plan'), look + '.orin_trt10.3.plan'
     try:
@@ -171,20 +175,20 @@ def provide_look():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--precision', choices=('mixed', 'fp16'), default='mixed', help='for f8 and f7, where an engine has to be built (f9 has one form only)')
+    ap.add_argument('--precision', choices=('mixed', 'fp16'), default='mixed', help='for f8 and f7, where an engine has to be built (f9 and f10 have one form only)')
     ap.add_argument('--no-engine', action='store_true', help='only check / fetch the files')
     ap.add_argument('--build', action='store_true', help='build the engines even where the shipped ones would fit')
     ap.add_argument('--engines', default='default,t6s', help='comma-separated scopes: default (f7, refine), t6s (refine4)')
-    ap.add_argument('--no-fast', action='store_true', help='leave out network f9')
-    ap.add_argument('--networks', default=','.join(('f9',) + tuple(BE.NETWORKS)), help='comma-separated: f9 (the newest), f8 (the default network; it also takes over where f9 cannot run), f7')
+    ap.add_argument('--no-fast', action='store_true', help='leave out networks f9 and f10')
+    ap.add_argument('--networks', default=','.join(tuple(BE.FASTS) + tuple(BE.NETWORKS)), help='comma-separated: f10 (the default network of the node), f9, f8 (it takes over where f10 or f9 cannot run), f7')
     ap.add_argument('--columns', default='2', help="comma-separated column rates whose engines are provided as well (scope default): 2 = the node's default with network f8; '' = none")
     a = ap.parse_args()
     nets = [x for x in a.networks.split(',') if x]
-    f9 = 'f9' in nets and not a.no_fast                  # (its files are listed in models/<BE.FAST>.json, not in BE.NETWORKS)
-    nets = [x for x in nets if x != 'f9']
+    fast = [x for x in nets if x in BE.FASTS and not a.no_fast]      # (their files are listed in models/<BE.FAST>.json, not in BE.NETWORKS)
+    nets = [x for x in nets if x not in BE.FASTS]
     for net in nets:
         if net not in BE.NETWORKS:
-            raise SystemExit(f'--networks: unknown network {net} (f9, {", ".join(BE.NETWORKS)})')
+            raise SystemExit(f'--networks: unknown network {net} (f10, f9, {", ".join(BE.NETWORKS)})')
     os.makedirs(BE.MODELS, exist_ok=True)
     for name in [BE.NETWORKS[net]['name'] + e for net in nets for e in EXTS]:
         if name.split('_')[0] not in nets:               # a network dropped below (its files are neither here nor in the release)
@@ -200,7 +204,7 @@ def main():
         except Exception as ex:  # noqa: BLE001
             if os.path.exists(dst + '.part'):
                 os.remove(dst + '.part')
-            if name.startswith(BE.NETWORKS[BE.DEFAULT_NET]['name']):   # the default network must be there
+            if name.startswith(BE.NETWORKS[BE.DEFAULT_NET]['name']):   # the network that takes over must be there
                 raise SystemExit(f'cannot fetch {name}: {ex}')
             net_gone = name.split('_')[0]                # the other network's files are optional
             print(f'WARNING: cannot fetch {name} ({ex}): network {net_gone} is left out')
@@ -226,10 +230,11 @@ def main():
     for c in cols:
         if c not in BE.COLUMN_TAG:
             raise SystemExit(f'--columns: {c} is not a column setting (1.5, 2)')
-    # f9, then the finer-column engines (f8 at 2 = the node's default), for the networks that have weights of that view; then the rest
-    if f9 and 'default' in scopes:
-        provide_fast(a.build)
-        if not a.build:
+    # f10 and f9, then the finer-column engines (f8 at 2 = what takes over where f10 or f9 cannot run), for the networks that have weights of that view; then the rest
+    if 'default' in scopes:
+        for net in fast:
+            provide_fast(net, a.build)
+        if 'f9' in fast and not a.build:
             provide_look()
     has = lambda n, c: ('md5' + BE.COLUMN_TAG[c]) in BE.NETWORKS[n]
     for c in cols if nets else []:

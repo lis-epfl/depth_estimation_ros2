@@ -112,6 +112,19 @@ DepthEstimation::DepthEstimation(const rclcpp::NodeOptions& options) : Node("dep
     return r;
   });
   Load();
+  // A network that gives every value a probability says itself where an uncertain ray may end (sure_or_safe.hpp), in place of the rule by the surfaces around
+  cloud_opt_.sure_rule = cloud_opt_.safe_fill_radius > 0 && pipe_->Probabilities();
+  cloud_opt_.sure.near_range = cloud_opt_.rule.near_range;
+  if (pipe_->Probabilities()) {                                                // its trust is one from kSure on, below that it says where the ray may end
+    const float asked = cloud_opt_.trust_min;
+    cloud_opt_.trust_min = cloud_opt_.sure_rule ? kSure : std::max(asked, kSure);
+    if (cloud_opt_.trust_min != asked) RCLCPP_INFO(get_logger(), "trust_min %.2f is not used: network f10 calls a reading trusted from %.2f on", asked, cloud_opt_.trust_min);
+  } else if (f10_) {                                                           // f8 has taken over, with the settings of f9: settings that f10 does not use count again
+    if (std::fabs(cloud_opt_.sparse_cell - 0.14f) < 1e-4f) cloud_opt_.sparse_cell = 0.1f;
+    if (cloud_opt_.safe_fill_radius > 0 && cloud_opt_.own_rule && !(cloud_opt_.rule.near_trust <= 0.15f))
+      RCLCPP_WARN(get_logger(), "NOT FOR FLIGHTS: safe_near_trust is more than 0.15 (default 0.1), and network f8, which runs in place of f10, uses it: uncertain readings close to the drone give no "
+                  "point, and the map loses parts of near obstacles (docs/how_it_works.md)");
+  }
   if (publish_combined_) pub_combined_ = create_publisher<sensor_msgs::msg::PointCloud2>(combined_topic_, rclcpp::QoS(2));
   if (publish_cameras_) {
     for (int k = 0; k < 4; ++k)
@@ -165,10 +178,13 @@ DepthEstimation::DepthEstimation(const rclcpp::NodeOptions& options) : Node("dep
   SayRate();
   RCLCPP_INFO(get_logger(), "Ready: points in frame '%s' on %s (trust >= %.2f, range %.2f-%.1f m, every %d. pixel)", frame_id_.c_str(),
               combined_topic_.c_str(), cloud_opt_.trust_min, cloud_opt_.range_min, cloud_opt_.range_max, cloud_opt_.stride);
-  if (cloud_opt_.safe_fill_radius > 0)
+  if (cloud_opt_.sure_rule)
+    RCLCPP_INFO(get_logger(), "Safe cloud: a pixel below that trust ends its ray at the nearest surface up to which the network calls it free with %.0f %%, as a thinned point (one per %.2f m); "
+                "uncertain readings inside %.1f m that %d of their 24 neighbours confirm mark an obstacle", 100 * (1 - safe_share_), cloud_opt_.sparse_cell, cloud_opt_.sure.near_range, cloud_opt_.sure.support);
+  if (cloud_opt_.safe_fill_radius > 0 && !cloud_opt_.sure_rule)
     RCLCPP_INFO(get_logger(), "Safe cloud: pixels below that trust give a point at the nearest continuation of the trusted surfaces within %d window pixels (%.1f deg)",
                 cloud_opt_.safe_fill_radius, cloud_opt_.safe_fill_radius / 2.2);
-  if (cloud_opt_.safe_fill_radius > 0 && cloud_opt_.own_rule)
+  if (cloud_opt_.safe_fill_radius > 0 && cloud_opt_.own_rule && !cloud_opt_.sure_rule)
     RCLCPP_INFO(get_logger(), "Safe cloud: own reading or safe value by what lies around the pixel; own readings inside %.1f m give a point from trust %.2f (no surface around) / %.2f (nearer than the surfaces around) on, "
                 "thinned to one per %.2f m",
                 cloud_opt_.rule.near_range, cloud_opt_.rule.near_trust, cloud_opt_.rule.near_trust_filled, cloud_opt_.sparse_cell);
@@ -216,10 +232,11 @@ void DepthEstimation::DeclareParameters() {
   body_from_calib_ = declare_parameter<std::vector<double>>("body_from_calib", std::vector<double>{});
   body_mask_dir_ = declare_parameter<std::string>("body_mask_dir", "");
   depth_mode_ = declare_parameter<std::string>("depth_mode", "refine");
-  // WHICH VERSION FLIES: f9 (2026-12-23), f8 (2026-12-21, the default) or f7 (the first one). f9 is more than its weights: it comes with the cloud rule that it was tuned
+  // WHICH VERSION FLIES: f10 (2026-12-24), f9 (2026-12-23), f8 (2026-12-21, the default) or f7 (the first one). f9 is more than its weights: it comes with the cloud rule that it was tuned
   // with, the handling of covered cameras, the quick decoder and the pace that follows the map builder. The parameters below that are declared with f9_ have these
-  // defaults with f9 only, so that f8 and f7 give the clouds of the version of 2026-12-21, at its pace (docs/changes.md)
-  network_ = declare_parameter<std::string>("network", "f8");
+  // defaults with f9 only, so that f8 and f7 give the clouds of the version of 2026-12-21, at its pace (docs/changes.md). f10 has f9's defaults, and its own cloud rule:
+  // it gives every value a probability and says itself where an uncertain ray may end (sure_or_safe.hpp)
+  network_ = declare_parameter<std::string>("network", "f10");                 // (f8 until 2026-12-24; f8 still takes over where the engine of f10 or f9 cannot run: fast_engine)
   engine_path_ = declare_parameter<std::string>("engine_path", "");
   // The fast engine (docs/engines.md) is the engine of f9. If it cannot run here: auto (default) = f8 takes over, and the log says so; true = the node stops; false = it is
   // not even tried. A yaml or launch value true / false arrives as a bool, auto as a string.
@@ -230,7 +247,9 @@ void DepthEstimation::DeclareParameters() {
   fast_engine_ = fast.get_type() == rclcpp::ParameterType::PARAMETER_BOOL ? (fast.get<bool>() ? "true" : "false") : fast.get_type() == rclcpp::ParameterType::PARAMETER_STRING ? fast.get<std::string>() : "?";
   for (char& c : fast_engine_) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   if (fast_engine_ != "auto" && fast_engine_ != "true" && fast_engine_ != "false") throw std::runtime_error("fast_engine must be auto, true or false");
-  f9_ = engine_path_.empty() ? network_ == "f9" : F7Pipeline::IsFastEngineFile(engine_path_) || fast_engine_ == "true";      // (an engine given by hand: by its name)
+  f9_ = engine_path_.empty() ? F7Pipeline::IsFastNetwork(network_) : F7Pipeline::IsFastEngineFile(engine_path_) || fast_engine_ == "true";      // (an engine given by hand: by its name)
+  name_ = engine_path_.empty() ? network_ : F7Pipeline::FastNetworkOf(engine_path_);
+  f10_ = f9_ && name_ == "f10";
   models_dir_ = declare_parameter<std::string>("models_dir", "");
   // The second look (docs/how_it_works.md): one more pair per set in the fast engine, where something thin was near. Off by default.
   second_look_ = declare_parameter("second_look", false);
@@ -269,8 +288,12 @@ void DepthEstimation::DeclareParameters() {
   cloud_opt_.rule.near_trust = static_cast<float>(declare_parameter<double>("safe_near_trust", 0.10));
   cloud_opt_.rule.near_trust_filled = static_cast<float>(declare_parameter<double>("safe_near_trust_filled", 0.10));
   // Sparse points: at most one per cell of this size [m]; they keep a map's rays out without marking an obstacle. 0 = off.
-  const double sparse = declare_parameter<double>("safe_sparse_cell", 0.1);
+  const double usual = f10_ ? 0.14 : 0.1, sparse = declare_parameter<double>("safe_sparse_cell", usual);
   cloud_opt_.sparse_cell = sparse > 0 ? static_cast<float>(std::max(0.05, sparse)) : 0.f;
+  // f10: the probability that something stands in front of a stop. The network has learned the safe distances for three of them (direct_stages.cu): the larger one leaves more free space near blank
+  // walls and misses more thin things, the smaller one the other way round
+  safe_share_ = declare_parameter<double>("safe_share", static_cast<double>(kSafeShare));
+  if (std::none_of(std::begin(kSafeShares), std::end(kSafeShares), [this](float s) { return std::abs(safe_share_ - s) < 1e-3; })) throw std::runtime_error("safe_share must be 0.05, 0.1 or 0.25");
   cloud_opt_.sparse_trust = static_cast<float>(declare_parameter<double>("safe_sparse_trust", 0.4));   // uncertain own readings below this trust (1 = all of them)
   cloud_opt_.stop_factor = static_cast<float>(std::min(1.0, std::max(0.3, declare_parameter<double>("safe_stop_factor", 0.8))));   // the thinned ones stand at this share of the distance read
   cloud_opt_.front_stops = declare_parameter<bool>("safe_front_stops", true);                          // a thinned point where the nearest continuation lies in front of the pixel's point
@@ -280,14 +303,15 @@ void DepthEstimation::DeclareParameters() {
   cloud_opt_.sparse_weak = declare_parameter<bool>("safe_sparse_weak", false);                         // safe values that rest on little
   cloud_opt_.sparse_fill = declare_parameter<bool>("safe_sparse_fill", false);                         // all safe values
   // Settings for comparisons on the ground. In flight they are dangerous, because a map builder clears every direction without a point up to the border of its map
-  const bool own = cloud_opt_.own_rule, short_range = own && !(cloud_opt_.rule.near_range >= 4.f), high_trust = own && !(cloud_opt_.rule.near_trust <= 0.15f);   // (written so that nan is named too)
+  // (f10 has a rule of its own, which uses safe_near_range, but neither own_reading_rule nor safe_near_trust. Written so that nan is named too)
+  const bool own = cloud_opt_.own_rule || f10_, short_range = own && !(cloud_opt_.rule.near_range >= 4.f), high_trust = own && !f10_ && !(cloud_opt_.rule.near_trust <= 0.15f);
   if (cloud_opt_.safe_fill_radius == 0 || (f9_ && !own) || short_range || high_trust)
     RCLCPP_WARN(get_logger(), "NOT FOR FLIGHTS: %s: uncertain readings close to the drone give no point, and the map loses parts of near obstacles (docs/how_it_works.md)",
                 cloud_opt_.safe_fill_radius == 0 ? "safe_cloud is false (own_reading_rule is off with it)" : !own ? "own_reading_rule is false, and network f9 needs it"
                 : short_range ? "safe_near_range is less than 4 m" : "safe_near_trust is more than 0.15 (default 0.1)");
   else if (own && sparse > 0.2)
     RCLCPP_WARN(get_logger(), "NOT FOR FLIGHTS: safe_sparse_cell %.2f m is larger than a voxel of the map (0.2 m): voxels stay without a point, and uncertain near surfaces are cleared "
-                "(default 0.1)", sparse);
+                "(default %.2f)", sparse, usual);
   if (cloud_opt_.range_max < 10.f)
     RCLCPP_WARN(get_logger(), "NOT FOR FLIGHTS: range_max %.1f m: what is farther away gives no point, and the map takes the whole direction for free, up to its border "
                 "(7.3 m in the fleet's map)", cloud_opt_.range_max);
@@ -317,6 +341,8 @@ void DepthEstimation::DeclareParameters() {
   if (!limit_.Set(max_rate_)) throw std::runtime_error("max_rate must be 0 (a cloud for every image set) or at least 2 clouds per second");
   // ... unless the map builder keeps up with a cloud for every image set, by the times of its maps (map_pace.hpp). false: max_rate whatever it does
   listen_ = declare_parameter<bool>("max_rate_auto", true);
+  if (f10_) pace_.SetsMayWait(0.75, 37.8);                                     // every set of cameras that send 25 per second, 5 of 6 at 30 per second (one waits up to 25 ms). 37.8 ms: the pace of its first weights;
+                                                                               // its 34 ms of today leave the map builder 33 ms per cloud this way and the graphics processor a reserve (map_pace.hpp)
   // Hold a finished cloud until the drone's pose for its stamp has arrived (pose_wait.hpp): for a map builder that throws clouds without a pose away
   wait_for_pose_ = declare_parameter<bool>("wait_for_pose", false);
   info_hfov_deg_ = declare_parameter<double>("camera_info_hfov_deg", 110.0);
@@ -324,7 +350,7 @@ void DepthEstimation::DeclareParameters() {
   info_tilt_deg_ = declare_parameter<double>("camera_info_tilt_deg", 8.0);
   info_cones_ = static_cast<int>(declare_parameter<int>("camera_info_cones", 4));
   // The network on finer columns for all four pairs (docs/how_it_works.md): 2 = twice the column rate, 1 = the standard rate.
-  // 0 (the default) = 2 with the networks f9 and f8 in the modes f7 and refine, else 1 (see Load()).
+  // 0 (the default) = 2 with the networks f10, f9 and f8 in the modes f7 and refine, else 1 (see Load()).
   columns_ = declare_parameter<double>("columns", 0.0);
   columns_grid_w_ = static_cast<int>(declare_parameter<int>("columns_grid_w", 0));
   // The calibration alarm (docs/calibration_and_masks.md): a warning in the log and on /diagnostics when the calibration file does not fit the cameras any more. It changes no point.
@@ -342,10 +368,10 @@ void DepthEstimation::Load() {
   const std::string share = ament_index_cpp::get_package_share_directory("depth_estimation_ros2");
   if (calibration_file_.empty()) calibration_file_ = share + "/config/calibration/kalibr_imucam_chain.yaml";
   const std::string models = models_dir_.empty() ? share + "/models" : models_dir_;
-  if (!F7Pipeline::KnownNetwork(network_)) throw std::runtime_error("network must be f9, f8 or f7, not '" + network_ + "'");
+  if (!F7Pipeline::KnownNetwork(network_)) throw std::runtime_error("network must be f10, f9, f8 or f7, not '" + network_ + "'");
   const bool own_engine = !engine_path_.empty();
   if (!own_engine) engine_path_ = models + "/" + F7Pipeline::EngineFileForMode(depth_mode_, network_);
-  // columns: 0 = the default of the network and the mode: twice the column rate with f9 and f8 in the modes f7 and refine (the engine
+  // columns: 0 = the default of the network and the mode: twice the column rate with f10, f9 and f8 in the modes f7 and refine (the engine
   // <engine name>_c20.plan), else the standard rate: f7 has no weights for finer columns, refinement 4 runs at the standard rate,
   // and an engine given as engine_path is taken to be a standard one unless its name (*_ops.plan: a fast engine) or columns says otherwise.
   const bool columns_auto = columns_ == 0.0;
@@ -353,7 +379,7 @@ void DepthEstimation::Load() {
   if (columns_ != 1.0) {
     if (columns_ != 1.5 && columns_ != 2.0) throw std::runtime_error("columns must be 1, 1.5 or 2 (0 = the default of the network and the mode)");
     if (depth_mode_ == "refine4") throw std::runtime_error("depth_mode refine4 does not run with finer columns: set columns:=1, or use refine or f7");
-    if (!own_engine && network_ == "f7") throw std::runtime_error("finer columns need network f9 or f8 (f7 has no weights for them): set columns:=1 or network:=f8");
+    if (!own_engine && network_ == "f7") throw std::runtime_error("finer columns need network f10, f9 or f8 (f7 has no weights for them): set columns:=1 or network:=f8");
     if (columns_grid_w_ == 0) columns_grid_w_ = columns_ == 1.5 ? 384 : 512;
     if (!own_engine) engine_path_.insert(engine_path_.size() - 5, columns_ == 1.5 ? "_c15" : "_c20");
   }
@@ -439,13 +465,15 @@ void DepthEstimation::Load() {
   po.protect_model = protect_model_;
   po.protect_thr = static_cast<float>(protect_threshold_);
   po.disp_offset = static_cast<float>(disp_offset_);
+  po.safe_share = cloud_opt_.safe_fill_radius > 0 ? static_cast<float>(safe_share_) : 0.f;   // (used by networks that give every value a probability: f10)
+  po.fair_trust = kFairTrust;                                                      // (the same: an uncertain reading that is more likely right than wrong may mark, if its neighbours agree)
   if (columns_ != 1.0) {
     po.hx = columns_;
     po.grid_w = columns_grid_w_;
     RCLCPP_INFO(get_logger(), "Columns: the network runs at %.1f x the column rate on pair windows of %d columns (%.0f deg)", columns_, columns_grid_w_,
                 columns_grid_w_ / (2.2 * columns_));
   } else if (columns_auto) {
-    RCLCPP_INFO(get_logger(), "Columns: the standard column rate (finer columns are the default only with the networks f9 and f8 in the modes f7 and refine)");
+    RCLCPP_INFO(get_logger(), "Columns: the standard column rate (finer columns are the default only with the networks f10, f9 and f8 in the modes f7 and refine)");
   }
   std::string merr;
   if (depth_mode_ == "refine4") {   // the shipped configs set refine_model (mode refine's stage): say what is not used, no warning
@@ -460,15 +488,16 @@ void DepthEstimation::Load() {
   }
   if (!F7Pipeline::ApplyMode(&po, depth_mode_, models, &merr)) throw std::runtime_error(merr);
   RCLCPP_INFO(get_logger(), "Depth mode: %s (%s)", depth_mode_.c_str(),
-              depth_mode_ == "f7" ? "the network alone" : depth_mode_ == "refine" ? "network + refinement stage" : "network + refinement 4");
+              depth_mode_ == "f7" ? "the network alone" : depth_mode_ == "refine" ? f10_ ? "network f10 has its own last stage and runs without the refinement stage; only f8 in its place would run with it" : "network + refinement stage" : "network + refinement 4");
   if (own_engine)
     RCLCPP_INFO(get_logger(), "Network: the engine given as engine_path (%s); the parameter network is not used", engine_path_.c_str());
   else
     RCLCPP_INFO(get_logger(), "Network: %s (%s)%s", network_.c_str(),
-                f9_ ? "the version of 2026-12-23: network, cloud rule and pace belong together"
+                f10_ ? "the version of 2026-12-24: network, cloud rule and pace belong together"
+                : f9_ ? "the version of 2026-12-23: network, cloud rule and pace belong together"
                 : network_ == "f7" ? "trained with synthetic pictures only"
                                 : columns_ != 1.0 ? "trained with synthetic and real pictures, for finer columns" : "trained with synthetic and real pictures",
-                f9_ ? "" : ", with the cloud rule and the pace of the version of 2026-12-21. network:=f9 selects the new version (docs/changes.md)");
+                f9_ ? "" : ", with the cloud rule and the pace of the version of 2026-12-21. network:=f9 and network:=f10 select the new versions (docs/changes.md)");
   BuildPipeline(po, models, own_engine, keep);
   RCLCPP_INFO(get_logger(), "%s", pipe_->Describe().c_str());
   SetView(keep);
@@ -514,17 +543,17 @@ void DepthEstimation::Load() {
   }
 }
 
-// Network f9 on its engine, the fast one; f8 and f7 on the standard ones. If f9 cannot run here (kernel library or engine missing, built for another TensorRT, failed check, a
+// Networks f9 and f10 on their engines, the fast ones; f8 and f7 on the standard ones. If f9 (f10) cannot run here (kernel library or engine missing, built for another TensorRT, failed check, a
 // setting that it does not know), that is an ERROR in the log, and f8 takes over: slower and less accurate, with all the other settings of f9 (fast_engine true: the node stops).
 void DepthEstimation::BuildPipeline(const F7Pipeline::Options& standard, const std::string& models, bool own_engine, const std::array<cv::Mat, 4>& keep) {
   slow_reason_.clear();
   fast_ = false;
   if (!f9_) {
-    if (fast_engine_ == "true") throw std::runtime_error("fast_engine is true, but only network f9 runs on the fast engine: set network:=f9, or leave fast_engine out");
+    if (fast_engine_ == "true") throw std::runtime_error("fast_engine is true, but only the networks f9 and f10 run on the fast engine: set network:=f9 or network:=f10, or leave fast_engine out");
   } else if (fast_engine_ == "false") {
     if (own_engine) throw std::runtime_error("fast_engine is false, but engine_path names a fast engine (" + engine_path_ + "): leave one of the two out");
     slow_reason_ = "fast_engine is false";
-    RCLCPP_WARN(get_logger(), "NETWORK f8 RUNS INSTEAD OF f9: f9 needs the fast engine, and fast_engine is false. The other settings are those of f9; network:=f8 is the version of 2026-12-21 as it was");
+    RCLCPP_WARN(get_logger(), "NETWORK f8 RUNS INSTEAD OF %s: %s needs the fast engine, and fast_engine is false. The other settings are those of f9; network:=f8 is the version of 2026-12-21 as it was", name_.c_str(), name_.c_str());
   } else {
     std::string why, file = own_engine ? engine_path_ : F7Pipeline::FastEngineFile(depth_mode_, network_, columns_);
     auto start = [&](const std::string& engine) {                             // the fast form with this engine, checked
@@ -546,7 +575,7 @@ void DepthEstimation::BuildPipeline(const F7Pipeline::Options& standard, const s
     if (why.empty() && !gpu_pre_) why = "gpu_preprocessing is false";
     if (why.empty()) why = F7Pipeline::WhyNotFast(standard);
     if (why.empty()) {
-      if (second_look_ && !own_engine) {                                     // the engine with the second look; if it cannot run, the one without it
+      if (second_look_ && !own_engine && !f10_) {                                     // the engine with the second look; if it cannot run, the one without it
         const std::string look = models + "/" + F7Pipeline::FastEngineFile(depth_mode_, network_, columns_, true);
         try {
           if (!std::ifstream(look).good()) throw std::runtime_error("its engine " + look + " is missing");
@@ -562,7 +591,8 @@ void DepthEstimation::BuildPipeline(const F7Pipeline::Options& standard, const s
       }
       try {
         start(file);
-        if (second_look_ && own_engine) RCLCPP_WARN(get_logger(), "SECOND LOOK: second_look is not used, because engine_path names the engine (with the second look: a file made by build_engine.py --network f9 --second-look)");
+        if (second_look_ && f10_) RCLCPP_WARN(get_logger(), "SECOND LOOK: OFF, although second_look is true: only network f9 has it");
+        else if (second_look_ && own_engine) RCLCPP_WARN(get_logger(), "SECOND LOOK: second_look is not used, because engine_path names the engine (with the second look: a file made by build_engine.py --network f9 --second-look)");
         return;
       } catch (const std::exception& e) {
         free_pieces_.clear();                                                // (they belong to the pipeline)
@@ -571,12 +601,12 @@ void DepthEstimation::BuildPipeline(const F7Pipeline::Options& standard, const s
       }
     }
     if (own_engine) throw std::runtime_error("engine_path names a fast engine (" + file + "), which cannot run here: " + why);      // (there is no other one to go back to)
-    if (fast_engine_ == "true") throw std::runtime_error("network f9 cannot run, and fast_engine is true: " + why + " (docs/engines.md)");
+    if (fast_engine_ == "true") throw std::runtime_error("network " + name_ + " cannot run, and fast_engine is true: " + why + " (docs/engines.md)");
     slow_reason_ = why;
     RCLCPP_ERROR(get_logger(),
-                 "NETWORK f9 CANNOT RUN: %s. Network f8 takes over: less accurate, only about 15 clouds per second on an Orin NX at 612 MHz. Do not fly with it: "
+                 "NETWORK %s CANNOT RUN: %s. Network f8 takes over: less accurate, only about 15 clouds per second on an Orin NX at 612 MHz. Do not fly with it: "
                  "repair it (docs/engines.md), or go back to the version of 2026-12-21 with network:=f8",
-                 why.c_str());
+                 name_.c_str(), why.c_str());
   }
   if (second_look_) RCLCPP_WARN(get_logger(), "SECOND LOOK: OFF, although second_look is true: only network f9 has it");
   pipe_ = std::make_unique<F7Pipeline>(standard, rig_);
@@ -663,7 +693,8 @@ void DepthEstimation::OnRaw(int cam, const sensor_msgs::msg::Image::ConstSharedP
 }
 
 void DepthEstimation::Offer(std::shared_ptr<ImageSet> set) {
-  set_at_ = SteadyNs();
+  const int64_t at = SteadyNs(), before = set_at_.exchange(at);
+  if (before == 0 || at - before > 500000000) sets_since_ = at;                // the cameras have begun (again)
   const int64_t stamp = Ns(set->stamp);
   pace_.Set(stamp);
   if (!Wants(stamp) || pace_.LeaveOut()) {                                     // (LeaveOut: once, before every set becomes a cloud, map_pace.hpp)
@@ -673,6 +704,7 @@ void DepthEstimation::Offer(std::shared_ptr<ImageSet> set) {
     return;
   }
   limit_.Used(stamp);
+  pace_.Used(stamp);
   set->received = now();
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -995,7 +1027,7 @@ void DepthEstimation::Publish(const Prepared& in, const F7Pipeline::Output& all,
   const auto t0 = Clock::now();
   std::array<float, 4> share{};
   const unsigned weak = covered_voxel_ > 0 ? covered_.Weak(all.state, all.trust, in.black, &share) : 0;
-  const F7Pipeline::Output out{all.q, covered_.State(all.q, all.state, all.trust, in.black, weak), all.trust};   // without what the network makes of a picture that shows nothing
+  const F7Pipeline::Output out{all.q, covered_.State(all.q, all.state, all.trust, in.black, weak, cloud_opt_.sure_rule), all.trust};   // without what the network makes of a picture that shows nothing
   // The four windows at the same time: their points and what has to be counted
   const bool want_safe = pub_safe_ && pub_safe_->get_subscription_count() > 0;
   std::array<F7Pipeline::Counts, 4> counts;
@@ -1451,7 +1483,7 @@ void DepthEstimation::SayRate() {
     RCLCPP_INFO(get_logger(), "max_rate %.4g is no limit here: the network does %.1f image sets per second", max_rate_, could_);
 }
 
-bool DepthEstimation::Wants(int64_t stamp) const { return pace_.Every(SteadyNs()) || limit_.Wants(stamp); }
+bool DepthEstimation::Wants(int64_t stamp) const { return pace_.Takes(SteadyNs(), stamp) || limit_.Wants(stamp); }
 
 // Once per second: which node reads the clouds and publishes maps? Its maps are listened to, for WatchMaps() and for max_rate_auto. What follows from them goes to /diagnostics and, when it
 // changes, into the log
@@ -1517,7 +1549,7 @@ void DepthEstimation::Listen() {
   }
   const MapPace::State s = pace_.Now();
   const int state = several ? 1 : topic.empty() ? (map_builder_.empty() ? 0 : 2) : !sub_map_ ? 0 : cured_ == 0 ? 7 : !listen_ || cured_ < 0 ? 0 : s.every ? 3 : s.why == MapPace::Why::kSlow ? 4
-                  : s.why == MapPace::Why::kNotEach ? 5 : s.why == MapPace::Why::kNetwork && s.work_ms > MapPace::kStay * s.period_ms ? 6 : 0;
+                  : s.why == MapPace::Why::kNotEach ? 5 : s.why == MapPace::Why::kNetwork && s.work_ms > s.most_ms ? 6 : 0;
   char what[400] = "";
   if (listen_ && state == 0) std::snprintf(what, sizeof what, sub_map_ && cured_ < 0 ? "it has not said yet whether its fault is cured (docs/map_builder.md)" : "not judged yet");
   if (twins) std::snprintf(what, sizeof what, "two of them send their maps on this topic, or one that has ended is still in the lists of ROS (for up to 20 s)");
@@ -1525,10 +1557,14 @@ void DepthEstimation::Listen() {
   if (!topic.empty() && !sub_map_) std::snprintf(what, sizeof what, "its maps cannot be read here");   // (a warning has said why)
   if (state == 1) std::snprintf(what, sizeof what, "a second one reads the clouds, and the slower one would fall behind");
   if (state == 2) std::snprintf(what, sizeof what, "it is gone");
-  if (state == 3) std::snprintf(what, sizeof what, "it keeps up, %.0f ms per cloud (at most %.0f): EVERY IMAGE SET GIVES A CLOUD, %.1f per second", s.cloud_ms, MapPace::kStay * s.period_ms, 1000 / s.period_ms);
-  if (state == 4) std::snprintf(what, sizeof what, "%.0f ms per cloud; for a cloud from every image set it has to stay at %.0f or less for some seconds", s.cloud_ms, MapPace::kBegin * s.period_ms);
+  if (state == 3 && s.gap_ms > s.period_ms)
+    std::snprintf(what, sizeof what, "it keeps up, %.0f ms per cloud (at most %.0f): AS MANY IMAGE SETS GIVE A CLOUD AS THE NETWORK CAN DO (%.0f ms per set, the cameras send one every %.0f ms)", s.cloud_ms,
+                  MapPace::kStay * s.gap_ms, s.work_ms, s.period_ms);
+  else if (state == 3)
+    std::snprintf(what, sizeof what, "it keeps up, %.0f ms per cloud (at most %.0f): EVERY IMAGE SET GIVES A CLOUD, %.1f per second", s.cloud_ms, MapPace::kStay * s.gap_ms, 1000 / s.period_ms);
+  if (state == 4) std::snprintf(what, sizeof what, "%.0f ms per cloud; for a cloud from every image set it has to stay at %.0f or less for some seconds", s.cloud_ms, MapPace::kBegin * s.gap_ms);
   if (state == 5) std::snprintf(what, sizeof what, "not every cloud gets one map before the next cloud goes out (it takes longer, has no pose, or has a clock of its own)");
-  if (state == 6) std::snprintf(what, sizeof what, "the network needs %.0f ms per image set here, for a cloud from every set it has to be %.0f or less", s.work_ms, MapPace::kStay * s.period_ms);
+  if (state == 6) std::snprintf(what, sizeof what, "the network needs %.0f ms per image set here, for %s it has to be %.0f or less", s.work_ms, f10_ ? "more clouds" : "a cloud from every set", s.most_ms);
   if (state == 7)
     std::snprintf(what, sizeof what, "IT CAN END IN FLIGHT, and the planner would fly on with the last map: it does not say that this fault of it is cured (put docs/map_builder_faults.patch into it, docs/map_builder.md). "
                   "The fault comes with the clouds%s", listen_ ? ": once it is cured, every image set gives one while the map builder keeps up" : ", the more of them the sooner");
@@ -1601,10 +1637,10 @@ void DepthEstimation::Report() {
   }
   if (s.sets_in == 0) return;                                                  // (Watch() has said it)
   if (!slow_reason_.empty())
-    RCLCPP_WARN_THROTTLE(get_logger(), Steady(), 60000, "Network f8 runs because f9 cannot: %s", slow_reason_.c_str());
+    RCLCPP_WARN_THROTTLE(get_logger(), Steady(), 60000, "Network f8 runs because %s cannot: %s", name_.c_str(), slow_reason_.c_str());
   if (!verbose_ || s.sets_out == 0) return;
   const double n = static_cast<double>(s.sets_out);
-  const std::string left = s.left_out ? ", " + std::to_string(s.left_out) + " left out by max_rate" : "";
+  const std::string left = s.left_out ? ", " + std::to_string(s.left_out) + (f10_ ? " left out (max_rate, or no time for them)" : " left out by max_rate") : "";
   RCLCPP_INFO(get_logger(),
               "%.1f Hz out (%.1f Hz in, %lu dropped, %lu bad%s); per set: decode%s %.1f ms after the 4th image, GPU %.1f ms, cloud + publish %.1f ms; "
               "from the arrival of the 4th image to the published cloud %.0f ms (max %.0f); from the image stamp %.0f ms (max %.0f); %.0f points%s",
@@ -1652,6 +1688,7 @@ void DepthEstimation::Watch() {
   } else if (send != 0 && old(send, 0.5)) {
     why = "a cloud has been waiting to be sent for " + seconds(send) + ": does a reader of the topic hang?";
   } else {
+    if (!old(sets_since_, 1.0)) return;                                        // the image sets have only just begun to come (again): the first cloud is on its way (it needs 50 ms)
     std::lock_guard<std::mutex> lock(stat_mutex_);
     why = old(lost_at_, 2.0) ? "image sets come in, but none gets through: too little processor or GPU time?" : lost_why_;
   }

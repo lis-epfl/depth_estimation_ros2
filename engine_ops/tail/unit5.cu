@@ -2,7 +2,7 @@
 #include "tail_feature_fusion.cuh"
 #include "tail.h"
 using namespace sa;
-constexpr int FH = 56, FW = 128, FHW = FH * FW, FB = 32 * SG_W, G_GATE = FL<8>::END, G_FF = G_GATE + FL<16>::END;
+constexpr int FH = ROWS0, FW = 128, FHW = FH * FW, FB = 32 * SG_W, G_GATE = FL<8>::END, G_FF = G_GATE + FL<16>::END;
 constexpr size_t SH_G8 = static_cast<size_t>(ST_SHARED_GROUPS(FL<8>::WC + SG_W, FL<8>::END)) * 512, SH_F8 = static_cast<size_t>(ST_SHARED_GROUPS(FL<16>::WC + SG_W, FL<16>::END)) * 512;
 int st_ff_init() {
   cudaError_t e = cudaSuccess; auto lim = [&](auto* k, size_t n) { if (e == cudaSuccess) e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(n)); };

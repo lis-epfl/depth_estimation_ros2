@@ -5,6 +5,7 @@
 | `scripts/download_models.py` | checks the network files, installs the engines of the Orin or builds them ([engines.md](engines.md)) |
 | `scripts/build_engine.py` | builds one engine |
 | `scripts/make_body_masks.py` | makes the body masks of a drone from a flight recording ([masks](calibration_and_masks.md#body-masks)) |
+| `scripts/measure_body_turn.py` | measures how the drone's frame is turned against its cameras, and prints the line for its settings ([how](calibration_and_masks.md#measure-the-turn)) |
 | `ros2 run depth_estimation_ros2 fake_cameras` | sends picture files as the four cameras |
 | `ros2 run depth_estimation_ros2 depth_offline` | the node's whole path on picture files, without ROS |
 | `scripts/obstacle_check.sh` | counts what the map builder would clear of a recorded obstacle |

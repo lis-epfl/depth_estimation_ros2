@@ -2,7 +2,7 @@
 #include "tail_sparse_layers.cuh"
 #include "tail.h"
 using namespace sa;
-constexpr int SPH_ = 56, SPW = 128, SPN = SPH_ * SPW, SPB_ = 32 * SG_W, GS1 = V0::END, GS2 = GS1 + V1S::END, GS3 = GS2 + V1S::END, GS4 = GS3 + V3::END, GS_ALL = GS4 + V4S::ALL;
+constexpr int SPH_ = ROWS0, SPW = 128, SPN = SPH_ * SPW, SPB_ = 32 * SG_W, GS1 = V0::END, GS2 = GS1 + V1S::END, GS3 = GS2 + V1S::END, GS4 = GS3 + V3::END, GS_ALL = GS4 + V4S::ALL;
 constexpr size_t SS0 = static_cast<size_t>(ST_SHARED_GROUPS(V0::WC + SG_W, V0::END)) * 512, SS1 = static_cast<size_t>(ST_SHARED_GROUPS(V1S::WC + SG_W, V1S::END)) * 512, SS3 = static_cast<size_t>(ST_SHARED_GROUPS(V3::WC + SG_W, V3::END)) * 512,
                  SS4 = static_cast<size_t>(ST_SHARED_GROUPS(V4S::WC + SG_W, V4S::END) + SG_W * XB<3>::GROUPS) * 512;
 template <int NM> constexpr size_t SSF = static_cast<size_t>(ST_SHARED_GROUPS(FLS<NM>::WC + SG_W, FLS<NM>::END) + SG_W * XB<NM / 2>::GROUPS) * 512;

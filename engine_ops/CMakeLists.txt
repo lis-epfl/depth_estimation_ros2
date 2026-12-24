@@ -9,7 +9,17 @@ foreach(family match2 attention tail)
   include(${family}/sources.cmake)
 endforeach()
 
-add_library(depth_engine_ops SHARED ${OPS_SOURCES})
+# The kernels that are written for a fixed number of rows are compiled a second time for pictures of 576 rows (72 rows of cells, rows.h)
+set(OPS_SOURCES_R72 ${OPS_SOURCES})
+list(FILTER OPS_SOURCES_R72 INCLUDE REGEX "^(attention/attention_api|(attention|tail)/unit[0-9a-z_]+)\\.(cpp|cu)$")
+add_library(depth_engine_ops_r72 OBJECT ${OPS_SOURCES_R72})
+target_compile_definitions(depth_engine_ops_r72 PRIVATE DEPTH_OPS_ROWS=72)
+set_target_properties(depth_engine_ops_r72 PROPERTIES
+  CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON
+  CXX_VISIBILITY_PRESET hidden CUDA_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+target_include_directories(depth_engine_ops_r72 SYSTEM PRIVATE ${TENSORRT_INCLUDE_DIR} ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+
+add_library(depth_engine_ops SHARED ${OPS_SOURCES} $<TARGET_OBJECTS:depth_engine_ops_r72>)
 set_target_properties(depth_engine_ops PROPERTIES
   CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
   CXX_VISIBILITY_PRESET hidden CUDA_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON

@@ -32,7 +32,7 @@ depth_estimation_node:
     # every obstacle would be measured wrong by the same factor. 0.15 = OmniNxt (good files of nxt3, nxt6 and nxt10: 0.145 to 0.152); 0 = only compare the four distances of the file with each other.
     camera_distance: 0.15
     # Folder with cam0.png..cam3.png (camera resolution, 255 = keep, 0 = drone body / propeller guard). "" = no masks.
-    # Set by the launch file (argument body_mask). With network f9: the mask made on this drone, <package>/config/calibration/body_masks/<drone>, else the
+    # Set by the launch file (argument body_mask). With networks f10 and f9: the mask made on this drone, <package>/config/calibration/body_masks/<drone>, else the
     # package's, <package>/config/body_masks/<drone>, else none; with f8 and f7: the common mask <package>/config/body_masks/fleet
     # (docs/calibration_and_masks.md). Everything a mask hides stays without points, and a map builder may take that for free space.
     # body_mask_dir: "/absolute/path/body_masks/nxt7"
@@ -47,13 +47,14 @@ depth_estimation_node:
     #   depth_mode   "f7" (the network alone) | "refine" (+ the refinement stage, the default) | "refine4" (most accurate range, slower: for recordings)
     # depth_mode: "refine"
     #
-    #   network      WHICH VERSION FLIES: "f9" (2026-12-23: up to 30 clouds per second, sees more near obstacles; not flown yet) | "f8" (2026-12-21, the default) |
+    #   network      WHICH VERSION FLIES: "f10" (2026-12-24, THE DEFAULT: finer rows, trained with endless made-up worlds, right around small things; up to 25 clouds per second; NOT FLOWN YET) |
+    #                "f9" (2026-12-23: up to 30 clouds per second, sees more near obstacles than f8; not flown yet) | "f8" (2026-12-21, the default until 2026-12-24) |
     #                "f7" (the first one, trained with synthetic pictures only). For one drone: this line in config/calibration/drone_params.yaml.
-    #                The settings marked [f9] below have the default given there with f9 only; with f8 and f7 they are off, as in the version of 2026-12-21.
-    #   columns      0.0 = 2.0 with the networks f9 and f8 in the modes f7 and refine, else 1.0
-    #   fast_engine  the engine of f9: auto (default: f8 takes over, with an ERROR line, if it cannot run) | true (the node stops then) | false (docs/engines.md)
+    #                The settings marked [f9] below have the default given there with f9 and f10 only; with f8 and f7 they are off, as in the version of 2026-12-21.
+    #   columns      0.0 = 2.0 with the networks f10, f9 and f8 in the modes f7 and refine, else 1.0
+    #   fast_engine  the engines of f9 and f10: auto (default: f8 takes over, with an ERROR line, if it cannot run) | true (the node stops then) | false (docs/engines.md)
     #   safe_cloud   true (default): points where the node is unsure, so that a map that clears directions without points stays closed there
-    # network: "f8"
+    # network: "f10"
     # columns: 0.0            # 0 = the default of the network and the mode
     # safe_cloud: true
     # safe_fill_radius: 8     # window pixels (2.2 per degree) within which a trusted surface is looked for
@@ -63,31 +64,34 @@ depth_estimation_node:
     # own_reading_rule: true
     # safe_near_range: 4.0    # [m]
     # safe_near_trust: 0.10
-    # safe_sparse_cell: 0.1   # [m] at most one uncertain point per cell (one ends the map's ray, ten mark an obstacle); 0.0 = all of them
+    # safe_sparse_cell: 0.1   # [m] (0.14 with f10) at most one uncertain point per cell (one ends the map's ray, ten mark an obstacle); 0.0 = all of them
+    # safe_share: 0.1         # f10 only: 0.05, 0.1 or 0.25, the probability that something stands in front of a stop. 0.25 = more free space near blank walls, more thin things missed
     # covered_camera_voxel: 0.2   # [f9] [m] voxel size of the map builder. A camera whose picture shows nothing (covered lens, no light): its readings are left out
     #   (a pair of cameras that measures next to nothing, e.g. behind a fogged lens: the uncertain readings closer than 1 m)
     #   and its side gets a few points close to the drone that keep the map builder from clearing it; 0.0 = off (docs/how_it_works.md)
     # safe_stop_factor: 0.8   # such a point stands at this share of the distance read
+    # f10 needs no rule by the surfaces around: it gives every distance a probability, and an uncertain ray ends where the network calls it free with 90 %. From the settings
+    # above it uses safe_fill_radius, safe_near_range, safe_sparse_cell, safe_share and covered_camera_voxel; the others change nothing with it (docs/how_it_works.md).
 
     # TensorRT engine built on this machine by scripts/download_models.py (or scripts/build_engine.py). Default: the depth mode's engine
-    # in the models folder (the launch file passes <package>/models): f9_b224_s2d_c20_ops.plan for f9 (the fast engine), f8_b224_s2d_c20.plan for f8 (at twice
-    # the column rate), <network>_b224_s2d.plan at the standard rate, <network>_b224_s2d_t6s.plan for refine4. A file *_ops.plan given here counts as network f9.
+    # in the models folder (the launch file passes <package>/models): f10_b224_s2d_c20_ops.plan for f10 and f9_b224_s2d_c20_ops.plan for f9 (the fast engines), f8_b224_s2d_c20.plan for f8 (at twice
+    # the column rate), <network>_b224_s2d.plan at the standard rate, <network>_b224_s2d_t6s.plan for refine4. A file f10_*_ops.plan given here counts as network f10, any other *_ops.plan as f9.
     # engine_path: "/absolute/path/f7_b224_s2d.plan"
 
     # Weights of the refinement stage of depth mode "refine": a file in <package>/models or an absolute path. "auto" (the default when nothing is set) =
-    # f7_refine_r37c2b.frf with f9, f7_refine_r26_fast.frf with f8 and f7. The other files and what they are good for: docs/refinement.md.
+    # f7_refine_r37c2b.frf with f9, f7_refine_r26_fast.frf with f8 and f7, none with f10 (its last stage is part of the network). The other files and what they are good for: docs/refinement.md.
     # Without the stage: depth_mode "f7" ("" is the same as "auto"). CC BY-NC 4.0 weights.
     # It is left out here on purpose: a package that was built before this version takes the word "auto" for the name of a file and stops.
     # refine_model: "auto"
-    # Weights of a second pass of the stage; "" = off. None is shipped. f9 cannot run with it.
+    # Weights of a second pass of the stage; "" = off. None is shipped. f9 and f10 cannot run with it.
     # refine_model2: ""
 
     # Constant correction of a standard engine's shift, in grid pixels. The default weights of the refinement stage correct it themselves: leave it at 0.0
-    # (docs/refinement.md). f9 cannot run with any other value.
+    # (docs/refinement.md). f9 and f10 cannot run with any other value.
     # disp_offset: 0.0
 
     # Learned mask for thin objects in mode "refine" (docs/refinement.md); "" = off. Only with refine_model "f7_refine_r28_xsm65_p1.frf": with any other
-    # file the node stops at the start and says so. f9 cannot run with it. protect_threshold 0.0 = the threshold in the file (0.10). CC BY-NC 4.0 weights.
+    # file the node stops at the start and says so. f9 and f10 cannot run with it. protect_threshold 0.0 = the threshold in the file (0.10). CC BY-NC 4.0 weights.
     # protect_model: "f7_protect_r30.fpd"
     # protect_threshold: 0.0
 
@@ -101,7 +105,7 @@ depth_estimation_node:
     # (docs/performance.md).
     # fast_decode: true
 
-    # [f9] AT MOST SO MANY CLOUDS PER SECOND (README "Before you fly"): set by the launch argument max_rate (15 with f9; 0 = a cloud for every set of images: f8 and f7, which
+    # [f9] AT MOST SO MANY CLOUDS PER SECOND (README "Before you fly"): set by the launch argument max_rate (15 with f9 and f10; 0 = a cloud for every set of images: f8 and f7, which
     # are slower than the cameras), NOT in this file: an entry here would win over the launch argument. The sets in between are left out before they are decoded, by their stamps: of 30 sets per second every
     # second one is used with 15 (and with 25 as well: the next step is 30). This is the rate at the start, without a map builder, and while the map builder is not cured or
     # needs longer than the time between two sets: it works on the clouds one after the other, and its map would fall behind by its whole queue.

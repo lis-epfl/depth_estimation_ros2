@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdint>
+#include "../rows.h"
 
 #define DFI __device__ __forceinline__
 #define UNROLL _Pragma("unroll")

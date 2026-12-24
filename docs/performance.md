@@ -1,11 +1,11 @@
 # How fast, how accurate
 
-All times: Jetson Orin NX 16 GB, JetPack 6.2.1, TensorRT 10.3, GPU clock at 612 MHz (the setting of the fleet), four JPEG pictures of 1280 x 800. Where no network is named, the numbers are for `f9` ([which version](../README.md#which-version-f9-f8-or-f7)).
+All times: Jetson Orin NX 16 GB, JetPack 6.2.1, TensorRT 10.3, GPU clock at 612 MHz (the setting of the fleet), four JPEG pictures of 1280 x 800. Where no network is named, the numbers are for `f9` ([which version](../README.md#which-version-f10-f9-f8-or-f7)).
 "`f8`" always means the default settings of the version of 2026-12-21.
 
 ## Speed
 
-| | **`f9`** | `f8` (the default) | `f8` with `columns:=1`; `f7` | `depth_mode:=refine4` |
+| | **`f9`** | `f8` (the default until 2026-12-24) | `f8` with `columns:=1`; `f7` | `depth_mode:=refine4` |
 |---|---|---|---|---|
 | GPU time per set | **23.9 ms** | 66.8 ms | 38.4 ms | 43.1 ms |
 | clouds per second the node can do | **30** (cameras at 30 per second) | 15 | 25 | 24 |
@@ -121,7 +121,7 @@ The same question, asked the way the map builder works: voxels of 0.2 m, one poi
 | plain rendered rooms | 7.0 % | 6.6 % | **1.4 %** |
 | rendered rooms with blank walls | 6.8 % | 10.2 % | **0.9 %** |
 
-So with the drone on the floor and in rooms with blank walls the network of `f9` alone would open the map; only together with the rule it is safer than `f8`. In the air recorded flights show no difference here.
+So with the drone on the floor and in rooms with blank walls `f9` with the older rule would open more of the map than `f8`; there it needs its own rule. In the air recorded flights show no difference here.
 
 **The size of the voxels** in the map builder of the drones may be another one ([map_builder.md](map_builder.md)). The rule was therefore tried with other sizes. Rays that go through a real surface, `f8` → `f9`
 (a second program, which counts a little less in all groups):

@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdint>
+#include "../rows.h"
 
 #define DFI __device__ __forceinline__
 #define UNROLL _Pragma("unroll")
@@ -239,7 +240,7 @@ DFI void attend(const u32 (&a)[M][CB / 2][4], WS& s, u32 base, float (&z)[M][CB]
 
 // contextual relative position term of the pyramid's level 3 (grid rows of GW cells): sum_j P_ij R[i - j], R = Rx[xi - xj] + Ry[yi - yj] (the projection of the separable encoding,
 // its bias inside Rx), from the marginals of the unnormalised attention P over the grid's rows and columns. Tables: 16 channels as 4 x 16 bytes, thread j reads
-// the internal channels {2j, 2j+1, 8+2j, 8+2j+1};  rx [2 GW - 1][64 bytes] (padded to 2 GW), ry [13][64 bytes]
+// the internal channels {2j, 2j+1, 8+2j, 8+2j+1};  rx [2 GW - 1][64 bytes] (padded to 2 GW), ry [2 GH - 1][64 bytes] (GH = 7 or 9 rows)
 template <int GW>
 struct PE7 {
   static constexpr bool on = true;
@@ -254,7 +255,7 @@ struct PE7 {
       float ac[4] = {0.f, 0.f, 0.f, 0.f}, tot = 0.f, px[GB][2]; UNROLL for (int g = 0; g < GB; ++g) px[g][0] = px[g][1] = 0.f;
       UNROLL for (int y = 0; y < NB / GB; ++y) {
         float r = 0.f; UNROLL for (int g = 0; g < GB; ++g) { const float l0 = e[y * GB + g][2 * hf], l1 = e[y * GB + g][2 * hf + 1]; px[g][0] += l0; px[g][1] += l1; r += l0 + l1; }
-        r = quad_sum(r); tot += r; const float4 v = ldwf(ry + (yi - y + 6) * 4);
+        r = quad_sum(r); tot += r; const float4 v = ldwf(ry + (yi - y + ROWS3 - 1) * 4);
         ac[0] = fmaf(r, v.x, ac[0]); ac[1] = fmaf(r, v.y, ac[1]); ac[2] = fmaf(r, v.z, ac[2]); ac[3] = fmaf(r, v.w, ac[3]);
       }
       UNROLL for (int g = 0; g < GB; ++g) UNROLL for (int d = 0; d < 4; ++d) UNROLL for (int l = 0; l < 2; ++l) {

@@ -18,7 +18,7 @@ Then look at `config/calibration/drone_params.yaml` of the drone. Entries there 
 - `columns` and `depth_mode`: with a value other than the default `f9` cannot run;
 - `body_mask_dir`, `safe_cloud`, `trust_min` and `refine_model`.
 
-**An entry `network` decides which version runs**: `"f9"` the new one, `"f8"` or no entry the default. Look at the line `Network: ...` in the log.
+**An entry `network` decides which version runs**: `"f9"`, `"f8"` (the default until 2026-12-24), or no entry: `f10`, the default since then. Look at the line `Network: ...` in the log.
 
 **If you made a body mask on this drone, copy it before the update.** The update replaces `config/body_masks/<drone>` by the mask of the package if that has one of the same name (nxt1, nxt3, nxt6, nxt10), without a word when `swarm-nxt`
 does the update. In the new place it stays, and the launch file takes it first:
@@ -32,10 +32,17 @@ If the build ends with `undefined reference to ...`, delete `build/depth_estimat
 **Does the map builder get the drone's pose from the onboard odometry?** Then write `wait_for_pose: true` into `config/calibration/drone_params.yaml` before you select `f9`: its clouds are there before the pose, and most of them would be thrown away
 ([why](map_builder.md#the-pose)). With motion capture nothing is lost.
 
+## Network f10 (2026-12-24)
+
+New, and **the default**: it runs when no `network` is set. `network:=f8`, or `network: "f8"` in `config/calibration/drone_params.yaml`, brings back the version that has flown. It measures small things in the air at their right distance, gives up to 25 clouds per second and has a cloud rule of its own:
+[f10.md](f10.md). **With `f8` and `f7` nothing changes, with `f9` next to nothing**: `f8` and `f7` give the same clouds bit for bit, `f9` the same up to the build of its engine, which is new for the new version of the kernels (half of its distances move by less than 0.35 %, 1 % of the pixels change between trusted and uncertain).
+
+New with every network: `scripts/measure_body_turn.py` [measures how the drone's frame is turned against its cameras](calibration_and_masks.md#measure-the-turn). And the warning `NO CLOUD ...: image sets come in, but none gets through` no longer comes in the first second after the cameras' pictures arrive again; it could, for the 50 ms that the first cloud needs.
+
 ## Since the version of 2026-12-21
 
-The version of 2026-12-21 is still the default: network `f8` with its cloud rule and its pace. The new version is network **`f9`** and has to be selected: `network:=f9`, or `network: "f9"` in `config/calibration/drone_params.yaml`
-([how](../README.md#which-version-f9-f8-or-f7)). **Without that, the points of a cloud are the same as before, bit for bit** (compared on 120 picture sets of three flights, for `f8`, `f7`, `columns:=1`, `refine4` and `depth_mode:=f7`), with one exception:
+The version of 2026-12-21 was still the default then (since 2026-12-24 it is `f10`): network `f8` with its cloud rule and its pace. The new version is network **`f9`** and has to be selected: `network:=f9`, or `network: "f9"` in `config/calibration/drone_params.yaml`
+([how](../README.md#which-version-f10-f9-f8-or-f7)). **Without that, the points of a cloud are the same as before, bit for bit** (compared on 120 picture sets of three flights, for `f8`, `f7`, `columns:=1`, `refine4` and `depth_mode:=f7`), with one exception:
 the lens terms in the first row of the next table.
 
 ### New for all networks

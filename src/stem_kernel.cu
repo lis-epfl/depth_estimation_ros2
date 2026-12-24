@@ -9,6 +9,9 @@
 //   y  = down(r2), stride 2    out column s - 4             3 x 3 x 32 -> 2 x 32             warps 4 (channels 0 .. 31), 5 (32 .. 63)
 // (the warps' shares: every group of four warps with the same number mod 4 = one tensor core has about the same number of products).
 // An m tile = 16 rows of one column: a loaded tile serves both output columns of the step. Weights and scales stay in registers.
+// Pictures with more rows go through the same kernel in two strips of 80 (128 or 144 cell rows) or 96 rows (160) that
+// overlap: 100 KB of shared memory hold whole columns of 112 rows and not more. A strip's own output rows end 2 rows inside its false borders,
+// where nothing depends on the rows that it does not see: the result is that of one sweep over whole columns, bit for bit.
 // Shared memory: a 32-byte record is split into its two 16-byte halves, kept in two planes [column][row][16]: eight neighbouring rows of a plane
 // are 128 contiguous bytes, so an ldmatrix never meets a bank conflict; the planes' bases are chosen so that the 8-byte stores do not either.
 // Arithmetic: activations are 32-byte records (u8, one scale per channel), weights s8, sums s32 on the tensor cores (mma m16n8k32: one 3 x 3
@@ -23,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 #include "depth_estimation_ros2/stem_kernel.h"
@@ -31,15 +35,19 @@ namespace {
 char g_err[256] = "";
 int Fail(const char* m) { snprintf(g_err, sizeof g_err, "%s", m); return -1; }
 
-constexpr int kCH = 112, kCW = 256, kST = 384;                               // cell rows / columns; threads
-constexpr int CS = (kCH + 2) * 16, CD = (kCH / 2 + 1) * 16;                  // bytes of a ring column of a half-record plane; of r2's even / odd rows
+constexpr int kCH = 112, kCW = 256, kST = 384;                               // cell rows (of the usual picture) / columns; threads
 constexpr int CI = 6, CA = 8, CB = 6, CC = 6;                                // ring columns: image, a, r1, r2
-// planes: 8-byte stores are served in groups of 16 threads = 4 rows x 32 bytes, which must cover the 32 banks once: the second half-record plane
-// lies 64 bytes (mod 128) behind the first; r2 keeps its even and its odd rows apart (down reads every second row): bases 0, 64, 16, 80 (mod 128)
-constexpr int pI = CI * CS, pA = CA * CS + 64, pB = CB * CS, pC = CC * CD + 96, pO = CC * CD + 112;
-static_assert(pI % 128 == 64 && pA % 128 == 64 && pB % 128 == 64 && pC % 128 == 64 && (pC + pO) % 128 == 16, "bank layout");
-constexpr int oI = 0, oA = 2 * pI, oB = oA + pA + CA * CS + 64, oC = oB + 2 * pB, kSmem = oC + 2 * pC + pO + CC * CD;
-static_assert(oA % 16 == 0 && oB % 16 == 0 && oC % 16 == 0 && kSmem <= 100 * 1024, "shared memory");
+// The rings of a block that sees CH cell rows
+template <int CH>
+struct Ring {
+  static constexpr int CS = (CH + 2) * 16, CD = (CH / 2 + 1) * 16;           // bytes of a ring column of a half-record plane; of r2's even / odd rows
+  // planes: 8-byte stores are served in groups of 16 threads = 4 rows x 32 bytes, which must cover the 32 banks once: the second half-record plane
+  // lies 64 bytes (mod 128) behind the first; r2 keeps its even and its odd rows apart (down reads every second row): bases 0, 64, 16, 80 (mod 128)
+  static constexpr int pI = CI * CS, pA = CA * CS + 64, pB = CB * CS, pC = CC * CD + 96, pO = CC * CD + 112;
+  static_assert(pI % 128 == 64 && pA % 128 == 64 && pB % 128 == 64 && pC % 128 == 64 && (pC + pO) % 128 == 16, "bank layout");
+  static constexpr int oI = 0, oA = 2 * pI, oB = oA + pA + CA * CS + 64, oC = oB + 2 * pB, kSmem = oC + 2 * pC + pO + CC * CD;
+  static_assert(oA % 16 == 0 && oB % 16 == 0 && oC % 16 == 0 && kSmem <= 100 * 1024, "shared memory");
+};
 
 struct StemDev {
   const int8_t* img;
@@ -48,6 +56,7 @@ struct StemDev {
   const float4* q[5];                                                        // [n tile * 4 + t]: (M', Z') of channels 8 t + 2 n, + 1
   const int2* k2;                                                            // the residual's factors
 };
+struct Strips { int rows, off, half; };                                      // a taller picture: its cell rows; first cell row of the second strip; output rows of the first one
 
 __device__ __forceinline__ uint32_t sptr(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
 template <int OFF>
@@ -138,9 +147,13 @@ __device__ __forceinline__ void unit(const Regs& R, const uint32_t (&ci)[4], con
 }
 
 // all steps of a warp that computes tiles i0 .. i1 - 1 of layer L (0 a, 1 r1, 2 r2, 3 down); wl: its weights (3, 4: down's channels 0 .. 31, 32 .. 63)
-template <int L>
-__device__ __forceinline__ void run(const StemDev& p, uint32_t sm, int wl, int i0, int i1) {
+template <int L, int CH>
+__device__ __forceinline__ void run(const StemDev& p, const Strips& z, uint32_t sm, int wl, int i0, int i1) {
+  constexpr int CS = Ring<CH>::CS, CD = Ring<CH>::CD, pI = Ring<CH>::pI, pA = Ring<CH>::pA, pB = Ring<CH>::pB, pC = Ring<CH>::pC, pO = Ring<CH>::pO;
+  constexpr int oI = Ring<CH>::oI, oA = Ring<CH>::oA, oB = Ring<CH>::oB, oC = Ring<CH>::oC;
+  constexpr bool STRIP = CH != kCH;
   const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3, view = blockIdx.x, lrow = (lane & 15) * 16;
+  const int rows = STRIP ? z.rows : kCH, r_off = STRIP && blockIdx.y ? z.off : 0;      // the picture's cell rows; the strip's first one
   Regs R;
 #pragma unroll
   for (int c = 0; c < 9; ++c)
@@ -150,13 +163,13 @@ __device__ __forceinline__ void run(const StemDev& p, uint32_t sm, int wl, int i
   for (int n = 0; n < 4; ++n) { R.q[n] = p.q[wl][4 * n + t]; R.k[n] = L == 2 ? p.k2[4 * n + t] : make_int2(0, 0); }
   // image columns x, x + 1: thread tid copies chunk tid (and tid + 384) of 112 rows x 2 columns x 2 half records; neighbouring chunks are
   // contiguous in global memory and lie on different banks
-  const int8_t* src = p.img + static_cast<size_t>(view) * kCH * kCW * 32;
+  const int8_t* src = p.img + (static_cast<size_t>(view) * rows + r_off) * kCW * 32;
   auto fetch = [&](int x) {
     const uint32_t s0 = slot6(x) * CS, s1 = slot6(x + 1) * CS;
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
       const int i = tid + k * kST, r = i >> 2, c = (i >> 1) & 1, xx = x + c;
-      if (k && i >= 4 * kCH) break;
+      if ((STRIP || k) && i >= 4 * CH) break;
       const bool in = static_cast<unsigned>(xx) < kCW;
       cp16(sm + oI + (i & 1) * pI + (c ? s1 : s0) + (r + 1) * 16, src + (in ? (r * kCW + xx) * 32 + (i & 1) * 16 : 0), in ? 16 : 0);
     }
@@ -193,8 +206,8 @@ __device__ __forceinline__ void run(const StemDev& p, uint32_t sm, int wl, int i
       uint32_t ci[3];
 #pragma unroll
       for (int j = 0; j < 3; ++j) ci[j] = bd + slot6(2 * k - 1 + j) * CD;
-      for (int i = i0; i < i1; ++i) {                                        // 16 output rows from 0, 16, 32, 40
-        const int r0 = min(16 * i, kCH / 2 - 16);
+      for (int i = i0; i < i1; ++i) {                                        // 16 output rows from 0, 16, 32, 40 (112 cell rows)
+        const int r0 = min(16 * i, CH / 2 - 16);
         int acc[4][4];
 #pragma unroll
         for (int n = 0; n < 4; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = kMagicI;
@@ -212,10 +225,11 @@ __device__ __forceinline__ void run(const StemDev& p, uint32_t sm, int wl, int i
 #pragma unroll
           for (int n = 0; n < 4; ++n) mma32<false>(acc[n], a[e & 1], R.b[y * 3 + j][n]);
         }
-        int8_t* o = p.out + (((static_cast<size_t>(view * 2 + (wl == 4)) * (kCH / 2) + r0 + g) * (kCW / 2)) + k) * 32 + 8 * t;
+        int8_t* o = p.out + (((static_cast<size_t>(view * 2 + (wl == 4)) * (rows / 2) + r_off / 2 + r0 + g) * (kCW / 2)) + k) * 32 + 8 * t;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {                                        // (u8 of the value + 128, then the sign bits flipped)
           const uint2 v = quant8(acc, h, R);
+          if (STRIP && (r_off / 2 + r0 + g + 8 * h < z.half) == (blockIdx.y != 0)) continue;       // the other strip's row
           *reinterpret_cast<uint2*>(o + h * 8 * (kCW / 2) * 32) = make_uint2(v.x ^ 0x80808080u, v.y ^ 0x80808080u);
         }
       }
@@ -223,27 +237,45 @@ __device__ __forceinline__ void run(const StemDev& p, uint32_t sm, int wl, int i
   }
 }
 
+// warp -> layer and its share of the tiles of 16 rows, one hex digit per warp (warp 0 = the last digit): 7 tiles (down: 4), 5 (3) or 6 (3)
+template <int CH> struct Share;
+template <> struct Share<112> { static constexpr unsigned long long layer = 0x111212432200ull, i0 = 0x462604002040ull, i1 = 0x674726444274ull; };
+template <> struct Share<80> { static constexpr unsigned long long layer = 0x111212432200ull, i0 = 0x432403002020ull, i1 = 0x543524333252ull; };
+template <> struct Share<96> { static constexpr unsigned long long layer = 0x111212432200ull, i0 = 0x432503002030ull, i1 = 0x643625333263ull; };
+
+template <int CH>
+__device__ __forceinline__ void stem(const StemDev& p, const Strips& z, uint32_t* smem) {
+  const uint32_t sm = sptr(smem);
+  for (int i = threadIdx.x; i < Ring<CH>::kSmem / 16; i += kST) reinterpret_cast<uint4*>(smem)[i] = make_uint4(0u, 0u, 0u, 0u);
+  const int w = 4 * (threadIdx.x >> 5), layer = static_cast<int>(Share<CH>::layer >> w) & 15, i0 = static_cast<int>(Share<CH>::i0 >> w) & 15, i1 = static_cast<int>(Share<CH>::i1 >> w) & 15;
+  if (layer == 0) run<0, CH>(p, z, sm, 0, i0, i1);
+  else if (layer == 1) run<1, CH>(p, z, sm, 1, i0, i1);
+  else if (layer == 2) run<2, CH>(p, z, sm, 2, i0, i1);
+  else run<3, CH>(p, z, sm, layer, i0, i1);
+}
+// the usual size: whole columns
 __global__ void __launch_bounds__(kST, 1) sk_stem_kernel(const StemDev p) {
   extern __shared__ __align__(16) unsigned char smem[];
-  const uint32_t sm = sptr(smem);
-  for (int i = threadIdx.x; i < kSmem / 16; i += kST) reinterpret_cast<uint4*>(smem)[i] = make_uint4(0u, 0u, 0u, 0u);
-  // warp -> layer and its share of the 7 (down: 4) tiles of 16 rows, one hex digit per warp (warp 0 = the last digit)
-  const int w = 4 * (threadIdx.x >> 5), layer = static_cast<int>(0x111212432200ull >> w) & 15, i0 = static_cast<int>(0x462604002040ull >> w) & 15, i1 = static_cast<int>(0x674726444274ull >> w) & 15;
-  if (layer == 0) run<0>(p, sm, 0, i0, i1);
-  else if (layer == 1) run<1>(p, sm, 1, i0, i1);
-  else if (layer == 2) run<2>(p, sm, 2, i0, i1);
-  else run<3>(p, sm, layer, i0, i1);
+  stem<kCH>(p, Strips{}, reinterpret_cast<uint32_t*>(smem));
+}
+template <int CH>
+__global__ void __launch_bounds__(kST, 1) sk_strip_kernel(const StemDev p, const Strips z) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  stem<CH>(p, z, reinterpret_cast<uint32_t*>(smem));
 }
 
 // ---------------------------------------------------------------------------------------------------------- guide --
-// 2 x 4 cells, stride 2, 24 -> 64 channels, left views, fp16 [4][56][128][64]. Tiles of 8 rows x 32 columns of the output, two input tiles in
+// 2 x 4 cells, stride 2, 24 -> 64 channels, left views, fp16 [4][56][128][64] (56 = half the cell rows). Tiles of 8 rows x 32 columns of the output, two input tiles in
 // shared memory (one loads while the other is used): [record half][row parity][66 columns][8 rows][16 bytes], a column = 128 contiguous bytes
 // (no bank conflicts for ldmatrix) + 32 bytes (none for the 16-byte copies either). An m tile = 8 rows x 2 output columns; weights in registers.
-constexpr int kGT = 256, kGC = 66, gS = 160, gH = kGC * gS, gP = 2 * gH, gB = 2 * gP, kGSmem = 2 * gB, kGView = 7 * 4;   // (kGView: tiles of a view)
+constexpr int kGT = 256, kGC = 66, gS = 160, gH = kGC * gS, gP = 2 * gH, gB = 2 * gP, kGSmem = 2 * gB;
 static_assert(gH % 128 == 64 && kGSmem <= 100 * 1024, "guide: bank layout");
 // S8: the output as s8 in TensorRT's C/32 layout [4][2][56][128][32] instead (qh: as for the ring records)
-template <bool S8>
+// CR: cell rows of the picture (a compile-time number: the usual size runs the same machine code as before there were others)
+template <bool S8, int CR>
 __global__ void __launch_bounds__(kGT, 1) sk_guide_kernel(const int8_t* __restrict__ img, void* __restrict__ out, const uint2* __restrict__ wh, const float4* __restrict__ qh, int tiles) {
+  constexpr int tv = CR / 4;                                                 // tiles of a view (tiles: of all pairs)
+  constexpr size_t np = static_cast<size_t>(CR / 2) * 128;                   // output pixels of a view
   extern __shared__ __align__(16) unsigned char smem[];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
   uint2 B[8][8];
@@ -256,14 +288,14 @@ __global__ void __launch_bounds__(kGT, 1) sk_guide_kernel(const int8_t* __restri
   for (int n = 0; n < 8; ++n) q[n] = qh[4 * n + t];
   const uint32_t sm = sptr(smem);
   auto fetch = [&](int tl, int bf) {                                         // chunk = (parity, row pair, column pair | row, column, half)
-    const int v = tl / 28, ty = (tl - v * 28) >> 2, x0 = 64 * (tl & 3) - 1;
+    const int v = tl / tv, ty = (tl - v * tv) >> 2, x0 = 64 * (tl & 3) - 1;
 #pragma unroll
     for (int k = 0; k < 9; ++k) {                                            // 2 x 8 x 66 x 2 chunks = 264 groups of 8 = 33 columns pairs x 4 row pairs x 2
       const int i = tid + k * kGT;
       if (i >= 2 * 8 * kGC * 2) break;
       const int gr = i >> 3, cp = gr >> 3, rp = (gr >> 1) & 3, par = gr & 1, row = 2 * rp + ((i >> 2) & 1), col = 2 * cp + ((i >> 1) & 1), h = i & 1, x = x0 + col;
       const bool in = static_cast<unsigned>(x) < kCW;
-      cp16(sm + static_cast<uint32_t>(bf * gB + par * gP + h * gH + col * gS + row * 16), img + (in ? ((v * kCH + 16 * ty + 2 * row + par) * kCW + x) * 32 + h * 16 : 0), in ? 16 : 0);
+      cp16(sm + static_cast<uint32_t>(bf * gB + par * gP + h * gH + col * gS + row * 16), img + (in ? ((v * CR + 16 * ty + 2 * row + par) * kCW + x) * 32 + h * 16 : 0), in ? 16 : 0);
     }
   };
   if (static_cast<int>(blockIdx.x) < tiles) fetch(blockIdx.x, 0);
@@ -272,10 +304,10 @@ __global__ void __launch_bounds__(kGT, 1) sk_guide_kernel(const int8_t* __restri
     asm volatile("cp.async.wait_all;\n" ::: "memory");
     __syncthreads();
     if (tl + static_cast<int>(gridDim.x) < tiles) fetch(tl + gridDim.x, bf ^ 1);
-    const int v = tl / 28, ty = (tl - v * 28) >> 2;
+    const int v = tl / tv, ty = (tl - v * tv) >> 2;
     const size_t px = static_cast<size_t>(8 * ty + g) * 128 + 32 * (tl & 3) + 4 * warp;   // output pixel (row g of the m tiles)
-    __half* o = static_cast<__half*>(out) + (static_cast<size_t>(v) * 56 * 128 + px) * 64 + 8 * t;
-    uint8_t* o8 = static_cast<uint8_t*>(out) + (static_cast<size_t>(v * 2) * 56 * 128 + px) * 32 + 8 * t;
+    __half* o = static_cast<__half*>(out) + (static_cast<size_t>(v) * np + px) * 64 + 8 * t;
+    uint8_t* o8 = static_cast<uint8_t*>(out) + (static_cast<size_t>(v * 2) * np + px) * 32 + 8 * t;
     for (int m = 0; m < 2; ++m) {                                            // output columns 4 warp + 2 m, + 1
       int acc[8][4];
 #pragma unroll
@@ -306,7 +338,7 @@ __global__ void __launch_bounds__(kGT, 1) sk_guide_kernel(const int8_t* __restri
             uint32_t b[8];
 #pragma unroll
             for (int n = 0; n < 4; ++n) { const float4 f = q[4 * k + n]; b[2 * n] = to_u8(acc[4 * k + n][2 * h], f.x, f.y); b[2 * n + 1] = to_u8(acc[4 * k + n][2 * h + 1], f.z, f.w); }
-            *reinterpret_cast<uint2*>(o8 + (2 * m + h) * 32 + static_cast<size_t>(k) * 56 * 128 * 32) =
+            *reinterpret_cast<uint2*>(o8 + (2 * m + h) * 32 + static_cast<size_t>(k) * np * 32) =
                 make_uint2(pack4(b[0], b[1], b[2], b[3]) ^ 0x80808080u, pack4(b[4], b[5], b[6], b[7]) ^ 0x80808080u);
           } else {
             uint32_t w[4];
@@ -323,11 +355,13 @@ __global__ void __launch_bounds__(kGT, 1) sk_guide_kernel(const int8_t* __restri
   }
 }
 
+template <int CR>
 __global__ void sk_half_kernel(const int8_t* __restrict__ in, __half* __restrict__ out, float s, int views) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;                      // views x 56 x 128 pixels
-  if (i >= views * 56 * 128) return;
-  const int v = i / (56 * 128), p = i - v * 56 * 128;
-  for (int c = 0; c < 64; ++c) out[static_cast<size_t>(i) * 64 + c] = __float2half_rn(s * in[(static_cast<size_t>(v * 2 + (c >> 5)) * 56 * 128 + p) * 32 + (c & 31)]);
+  constexpr int np = CR / 2 * 128;                                          // output pixels of a view
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;                      // views x np pixels
+  if (i >= views * np) return;
+  const int v = i / np, p = i - v * np;
+  for (int c = 0; c < 64; ++c) out[static_cast<size_t>(i) * 64 + c] = __float2half_rn(s * in[(static_cast<size_t>(v * 2 + (c >> 5)) * np + p) * 32 + (c & 31)]);
 }
 
 struct Handle {
@@ -336,8 +370,29 @@ struct Handle {
   const uint2* wh = nullptr;
   const float4 *qh = nullptr, *qh8 = nullptr;                                // guide: fp16 values / s8
   float s_out = 0.f, s_guide = 0.f;
-  int pairs = 4, gmax = 1;                                                   // gmax: blocks of the guide kernel that run at the same time
+  int pairs = 4, gmax = 1, rows = kCH;                                       // gmax: blocks of the guide kernel that run at the same time; cell rows of the pictures (sk_set_rows)
 };
+
+// calls f with the picture's cell rows as a compile-time number
+template <class F>
+void ForRows(int rows, F f) {
+  if (rows == 112) f(std::integral_constant<int, 112>());
+  else if (rows == 128) f(std::integral_constant<int, 128>());
+  else if (rows == 144) f(std::integral_constant<int, 144>());
+  else f(std::integral_constant<int, 160>());
+}
+template <int CR>
+cudaError_t GuideMemory() {
+  const cudaError_t e = cudaFuncSetAttribute(sk_guide_kernel<false, CR>, cudaFuncAttributeMaxDynamicSharedMemorySize, kGSmem);
+  return e == cudaSuccess ? cudaFuncSetAttribute(sk_guide_kernel<true, CR>, cudaFuncAttributeMaxDynamicSharedMemorySize, kGSmem) : e;
+}
+template <bool S8>
+void RunGuide(const Handle& h, const void* image, void* out, const float4* q, void* stream) {
+  ForRows(h.rows, [&](auto cr) {
+    const int tiles = h.pairs * h.rows / 4;                                 // (four per 16 cell rows)
+    sk_guide_kernel<S8, decltype(cr)::value><<<std::min(h.gmax, tiles), kGT, kGSmem, static_cast<cudaStream_t>(stream)>>>(static_cast<const int8_t*>(image), out, h.wh, q, tiles);
+  });
+}
 
 // B fragments of weights [O][I][taps] s8 (I <= 32 bytes of a record; the rest 0): [tap][n tile][lane]
 // The value (n tile n, column g) of the products = output channel 32 (n / 4) + 8 (g / 2) + 2 (n mod 4) + (g & 1): a thread's values of four n tiles
@@ -439,14 +494,18 @@ void* sk_create(const void* blob, size_t bytes) {
   int dev = 0, sms = 0, occ = 0;
   cudaError_t e = cudaMalloc(&h->mem, all.size());
   if (e == cudaSuccess) e = cudaMemcpy(h->mem, all.data(), all.size(), cudaMemcpyHostToDevice);
-  if (e == cudaSuccess) e = cudaFuncSetAttribute(sk_stem_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
-  if (e == cudaSuccess) e = cudaFuncSetAttribute(sk_guide_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kGSmem);
-  if (e == cudaSuccess) e = cudaFuncSetAttribute(sk_guide_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kGSmem);
+  if (e == cudaSuccess) e = cudaFuncSetAttribute(sk_stem_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Ring<112>::kSmem);
+  if (e == cudaSuccess) e = cudaFuncSetAttribute(sk_strip_kernel<80>, cudaFuncAttributeMaxDynamicSharedMemorySize, Ring<80>::kSmem);
+  if (e == cudaSuccess) e = cudaFuncSetAttribute(sk_strip_kernel<96>, cudaFuncAttributeMaxDynamicSharedMemorySize, Ring<96>::kSmem);
+  if (e == cudaSuccess) e = GuideMemory<112>();
+  if (e == cudaSuccess) e = GuideMemory<128>();
+  if (e == cudaSuccess) e = GuideMemory<144>();
+  if (e == cudaSuccess) e = GuideMemory<160>();
   if (e == cudaSuccess) e = cudaGetDevice(&dev);
   if (e == cudaSuccess) e = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-  if (e == cudaSuccess) e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, sk_guide_kernel<false>, kGT, kGSmem);
+  if (e == cudaSuccess) e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, sk_guide_kernel<false, 112>, kGT, kGSmem);
   if (e == cudaSuccess) e = cudaDeviceSynchronize();
-  if (e != cudaSuccess || occ < 1) { snprintf(g_err, sizeof g_err, "sk_create: %s (shared memory %d / %d bytes)", cudaGetErrorString(e), kSmem, kGSmem); if (h->mem) cudaFree(h->mem); delete h; return nullptr; }
+  if (e != cudaSuccess || occ < 1) { snprintf(g_err, sizeof g_err, "sk_create: %s (shared memory %d / %d bytes)", cudaGetErrorString(e), Ring<112>::kSmem, kGSmem); if (h->mem) cudaFree(h->mem); delete h; return nullptr; }
   const char* b = static_cast<const char*>(h->mem);
   auto U = [&](int i) { return reinterpret_cast<const uint2*>(b + off[i]); };
   auto Q = [&](int i) { return reinterpret_cast<const float4*>(b + off[i]); };
@@ -456,6 +515,11 @@ void* sk_create(const void* blob, size_t bytes) {
   h->s_out = f[nf - 1];
   h->gmax = sms * occ;
   return h;
+}
+int sk_set_rows(void* hv, int rows) {
+  if (!hv || (rows != 112 && rows != 128 && rows != 144 && rows != 160)) return Fail("sk_set_rows: the kernels know pictures of 448, 512, 576 and 640 rows");
+  static_cast<Handle*>(hv)->rows = rows;
+  return 0;
 }
 void sk_destroy(void* hv) { Handle* h = static_cast<Handle*>(hv); if (h) { cudaFree(h->mem); delete h; } }
 float sk_output_scale(void* h) { return h ? static_cast<Handle*>(h)->s_out : 0.f; }
@@ -471,15 +535,19 @@ int sk_run(void* hv, const void* image, void* out, void* stream) {
   if (!hv || !image || !out) return Fail("sk_run: null argument");
   StemDev p = static_cast<Handle*>(hv)->p;
   p.img = static_cast<const int8_t*>(image); p.out = static_cast<int8_t*>(out);
-  sk_stem_kernel<<<2 * static_cast<Handle*>(hv)->pairs, kST, kSmem, static_cast<cudaStream_t>(stream)>>>(p);
+  const int rows = static_cast<Handle*>(hv)->rows, views = 2 * static_cast<Handle*>(hv)->pairs;
+  const Strips z{rows, rows - (rows > 144 ? 96 : 80), rows / 4};
+  const cudaStream_t st = static_cast<cudaStream_t>(stream);
+  if (rows == kCH) sk_stem_kernel<<<views, kST, Ring<kCH>::kSmem, st>>>(p);
+  else if (rows <= 144) sk_strip_kernel<80><<<dim3(views, 2), kST, Ring<80>::kSmem, st>>>(p, z);
+  else sk_strip_kernel<96><<<dim3(views, 2), kST, Ring<96>::kSmem, st>>>(p, z);
   const cudaError_t e = cudaGetLastError();
   return e == cudaSuccess ? 0 : Fail(cudaGetErrorString(e));
 }
 int sk_guide(void* hv, const void* image, void* out, void* stream) {
   if (!hv || !image || !out) return Fail("sk_guide: null argument");
   const Handle* h = static_cast<Handle*>(hv);
-  const int tiles = h->pairs * kGView;
-  sk_guide_kernel<false><<<std::min(h->gmax, tiles), kGT, kGSmem, static_cast<cudaStream_t>(stream)>>>(static_cast<const int8_t*>(image), out, h->wh, h->qh, tiles);
+  RunGuide<false>(*h, image, out, h->qh, stream);
   const cudaError_t e = cudaGetLastError();
   return e == cudaSuccess ? 0 : Fail(cudaGetErrorString(e));
 }
@@ -487,8 +555,7 @@ int sk_guide_s8(void* hv, const void* image, void* out, void* stream) {
   if (!hv || !image || !out) return Fail("sk_guide_s8: null argument");
   const Handle* h = static_cast<Handle*>(hv);
   if (!(h->s_guide > 0.f)) return Fail("sk_guide_s8: the stem weights have no scale for the guide");
-  const int tiles = h->pairs * kGView;
-  sk_guide_kernel<true><<<std::min(h->gmax, tiles), kGT, kGSmem, static_cast<cudaStream_t>(stream)>>>(static_cast<const int8_t*>(image), out, h->wh, h->qh8, tiles);
+  RunGuide<true>(*h, image, out, h->qh8, stream);
   const cudaError_t e = cudaGetLastError();
   return e == cudaSuccess ? 0 : Fail(cudaGetErrorString(e));
 }
@@ -496,7 +563,9 @@ int sk_guide_s8(void* hv, const void* image, void* out, void* stream) {
 int sk_to_half(void* hv, const void* s8, void* out, void* stream) {
   if (!hv || !s8 || !out) return Fail("sk_to_half: null argument");
   const Handle* h = static_cast<Handle*>(hv);
-  sk_half_kernel<<<(2 * h->pairs * 56 * 128 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(static_cast<const int8_t*>(s8), static_cast<__half*>(out), h->s_out, 2 * h->pairs);
+  ForRows(h->rows, [&](auto cr) {
+    sk_half_kernel<decltype(cr)::value><<<(2 * h->pairs * (h->rows / 2 * 128) + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(static_cast<const int8_t*>(s8), static_cast<__half*>(out), h->s_out, 2 * h->pairs);
+  });
   const cudaError_t e = cudaGetLastError();
   return e == cudaSuccess ? 0 : Fail(cudaGetErrorString(e));
 }

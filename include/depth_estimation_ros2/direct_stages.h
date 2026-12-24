@@ -39,13 +39,29 @@ void ds_taps(float xy[8]);
 int ds_head_blocks(int h, int w);
 int ds_head(const void* lg, int fmt, const void* x3, int n, int h, int w, float ratio, float diff, float live, int gate, float trust_min,
             void* disp, void* occ, void* conf, void* bad, void* stream);
+// The same for a network with two values per cell: lg fp16 [n, h, w, channels]: the shares of the cells' answers (64), of their other hypotheses (64), then the other hypothesis'
+// confidence, visibility and correction (13 more are unused); with 160 channels (instead of 144) the trust of each of the cell's 4 x 4 pixels, added to the logit of the confidence; two fp32 [n, 4, h, w], in cells: disparity in front of the verification stage, the matching's second hypothesis and
+// its weight, the answer. gate: give out the surface with the largest share (values within 10 % + 1/2 px of each other are one surface), 0 = the mean of all
+// with 176 channels: moves = the result of da_run (pair_align.h), fp32 [n, 2, h, w, 4]: applied to the values, confidences and shares of the cells first; else null
+// safe > 0: a pixel is SURE if its trust reaches trust_min and its way is free: its SAFE VALUE, up to which the ray is free with probability 1 - safe (0.05, 0.1 or 0.25: the levels that a network has learned; else
+// only from the shares of its surfaces), is not nearer than 4/5 of its distance. The trust of every other pixel is replaced by 0.345 x (c + disparity / disparity of its safe value), c = 1 if the trust reaches at
+// least `fair`, else 0 (sure_or_safe.hpp reads it)
+int ds_head2(const void* lg, int channels, const void* x3, const void* two, const void* moves, int n, int h, int w, int gate, float trust_min, float safe, float fair, void* disp, void* occ, void* conf, void* bad,
+             void* stream);
+
+// The answer of a network with more rows than the pipeline's grid, brought back to that grid: disp, occ, conf fp32 [n, h_in, w]
+// (ds_head's output) -> [n, h_out, w]; of the rows whose centre lies in an output row the nearest trusted value, else the most trusted one (the
+// choice that ds_head makes between its two columns). h_out <= h_in <= 2 h_out.
+// coded: the trust of the uncertain ones carries their safe values (ds_head2 with safe > 0); the nearest of them stays
+int ds_rows(const void* d_in, const void* o_in, const void* c_in, int n, int h_in, int h_out, int w, float trust_min, int coded, void* disp, void* occ, void* conf,
+            void* stream);
 
 // Merge tables of a rig, from the geometry block / angle tables of a sph_fused handle on the same grid (sph_geometry must have run) and the
 // static validity maps: tab = uint16 [4, H, WIN, 2] (run pixel y * RW + x of the camera's two runs, 0xFFFF = not covered), state = uint8
 // [4, H, WIN] (0 no value, 1 measured, 2 + 1 + (dy + 3) * 7 + (dx + 3) = filled from the covered pixel at (dy, dx)). Synchronous setup.
 int ds_merge_tables(void* sph_handle, const void* vl, const void* vr, int fill_r, void* tab, void* state);
 int ds_merge(void* sph_handle, const void* tab, const void* state, const void* disp, const void* dr, const void* wr, const void* occ,
-             const void* conf, void* q, void* tr, void* stream);
+             const void* conf, int coded, void* q, void* tr, void* stream);   // coded: the trust comes from ds_head2 with safe > 0
 
 // (src/sph_fused.cu) what ds_merge needs of a handle: grid and window sizes, the q constants, the device tables
 struct ds_sph_view { int H, WIN, RH, RW; float rpxr, rpxr_a, irpxr, K; const void *geo, *col, *wrow, *wcol; };

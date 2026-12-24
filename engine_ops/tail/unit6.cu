@@ -2,7 +2,7 @@
 #include "tail_verification.cuh"
 #include "tail.h"
 using namespace sa;
-constexpr int VH = 56, VW = 128, VHW = VH * VW, VB = 32 * SG_W, G_A = S0::END, G_B = G_A + CL<2, 8>::END, G_S = G_B + CL<2, 8>::END, G_U = G_S + S2::END, G_VALL = G_U + S3::ALL;
+constexpr int VH = ROWS0, VW = 128, VHW = VH * VW, VB = 32 * SG_W, G_A = S0::END, G_B = G_A + CL<2, 8>::END, G_S = G_B + CL<2, 8>::END, G_U = G_S + S2::END, G_VALL = G_U + S3::ALL;
 constexpr size_t SV0 = static_cast<size_t>(ST_SHARED_GROUPS(S0::WX + SG_W, S0::END)) * 512, SV1 = static_cast<size_t>(ST_SHARED_GROUPS((CL<2, 8>::WC + SG_W), (CL<2, 8>::END))) * 512, SV2 = static_cast<size_t>(ST_SHARED_GROUPS(S2::WC + SG_W, S2::END)) * 512, SV3 = static_cast<size_t>(ST_SHARED_GROUPS(S3::WC + SG_W, S3::END)) * 512;
 int st_head_init() {
   cudaError_t e = cudaSuccess; auto lim = [&](auto* k, size_t n) { if (e == cudaSuccess) e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(n)); };

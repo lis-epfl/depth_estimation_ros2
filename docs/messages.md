@@ -1,6 +1,6 @@
 # Messages of the node
 
-In the order of a normal start, then what can go wrong. `cam0` .. `cam3` are the cameras in the order of the calibration (CAM_A .. CAM_D). Lines that come with network `f9` only ([which version](../README.md#which-version-f9-f8-or-f7)) are marked **[f9]**.
+In the order of a normal start, then what can go wrong. `cam0` .. `cam3` are the cameras in the order of the calibration (CAM_A .. CAM_D). Lines that come with network `f9` only ([which version](../README.md#which-version-f10-f9-f8-or-f7)) are marked **[f9]**.
 
 ## A normal start
 
@@ -11,7 +11,7 @@ In the order of a normal start, then what can go wrong. `cam0` .. `cam3` are the
 | `Body masks: none, the whole view is measured` or `Body masks: <folder>/cam{0..3}.png (made on this drone): they hide 0.1 % of the view` | the drone's own mask or none; less than 1 % hidden. With `f8` and `f7` the default is the common mask, and the line is a warning ([below](#clouds-come-but-look-out)) |
 | `cam0 <- <topic>: 1280x800, looks at azimuth ...` (four lines) | neighbours about 90 degrees apart; size as the cameras send it |
 | `Columns: the network runs at 2.0 x the column rate`, `Depth mode: refine` | the default settings |
-| `Network: f8 (trained with synthetic and real pictures, for finer columns), with the cloud rule and the pace of the version of 2026-12-21 ...` or `Network: f9 (the version of 2026-12-23 ...)` | **the version that runs.** Is it the one you want? If not: `network:=...`, or the entry `network` in the settings file of the drone |
+| `Network: f8 (trained with synthetic and real pictures, for finer columns), with the cloud rule and the pace of the version of 2026-12-21 ...` or `Network: f9 (the version of 2026-12-23 ...)` or `Network: f10 (the version of 2026-12-24 ...)` | **the version that runs.** Is it the one you want? If not: `network:=...`, or the entry `network` in the settings file of the drone |
 | `Fast engine: self-test passed (...)` **[f9]** | **must be there with `f9`** |
 | `JPEG images: the package's own decoder, only the ... % of the pixels that the network reads` **[f9]** | normal |
 | `max_rate 0: a cloud for every image set that the network can work on, the newest one first` | normal with `f8` and `f7` |
@@ -19,6 +19,7 @@ In the order of a normal start, then what can go wrong. `cam0` .. `cam3` are the
 | `max_rate 30: more than 15 clouds per second WHATEVER THE MAP BUILDER DOES ...` (with `f9` also for `max_rate 0`) | **set `max_rate` back to 15.** When the map builder falls behind, the map is 0.3 to 0.4 s old and up to 38 % of the clouds are lost ([numbers](map_builder.md#it-must-be-faster-than-the-clouds)) |
 | `Map builder /map_builder_node_0: IT CAN END IN FLIGHT, and the planner would fly on with the last map ...` | the map builder does not say that its fault is cured (the line comes once; `/diagnostics` goes on saying it). The node stays at 15 clouds per second. Put `map_builder_faults.patch` into it ([how](map_builder.md#first-two-faults-of-its-own)) |
 | `Map builder /map_builder_node_0: it keeps up, 25 ms per cloud (at most 32): EVERY IMAGE SET GIVES A CLOUD, 30.0 per second` | **the good line**, 2 to 4 s after the first maps |
+| `Map builder /map_builder_node_0: it keeps up, 21 ms per cloud (at most 36): AS MANY IMAGE SETS GIVE A CLOUD AS THE NETWORK CAN DO (34 ms per set, the cameras send one every 33 ms)` | **the good line with `f10`**: 25 of 30 sets per second ([why](f10.md#the-default-and-how-to-go-back)) |
 | `Map builder /map_builder_node_0: 43 ms per cloud; for a cloud from every image set it has to stay at 28 or less for some seconds. At most 15 clouds per second (max_rate)` | the map builder needs too long for every set: normal in a small room that it does not know yet and beside other busy programs. If it stays so: are there drones in the list `swarm_frames` that send no pose? `... not every cloud gets one map before the next cloud goes out`: normal in the first 3 seconds. Later, and with `it is gone` or `a second one reads the clouds`: `max_rate` holds; look at the map builder. `... the network needs 40 ms per image set here ...`: the GPU is too slow for every set (`f8` instead of `f9`, another program on it, a hot board) |
 | `The maps of /map_builder_node_0 cannot be read here: ...` | the package `env_builder_msgs` is not known to this node: it stays at `max_rate`, and nobody notices when the maps stay away. Load the workspace of the planner before the start |
 | `Subscribed to 4 compressed image topics` | normal |

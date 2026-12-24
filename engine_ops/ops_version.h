@@ -3,4 +3,4 @@
 // attention kernels as one prepared byte stream; with another order of the weights an engine would run and give wrong depth.
 // CHANGE THE TEXT with every change of the kernels, their attributes or the weight stream, here and in the graphs, and rebuild the engines.
 #pragma once
-#define DEPTH_OPS_VERSION "r37-090d4af5"
+#define DEPTH_OPS_VERSION "r39-72c"

@@ -109,8 +109,22 @@ __global__ __launch_bounds__(32 * SG_W, 1) void k_v3(const char* x, const char* 
     }
   }
 }
-// y as fp16 [N][H][W][64]. Weights: {k[2], b[2]} of 12 output blocks of U, the full range of the hidden values is [0, 1] (2 groups) | U [dx][dy][k: 4 of s', 2 of g8][n / 2], in units of k x step of s' | E in register order [k][n / 2] | {k[2], b[2]} of E (one group)
-struct V4 { static constexpr int WC = 2, END = WC + 324, WE = END, CE = WE + 12, ALL = CE + 1; };
+// y as fp16 [N][H][W][8 OB]: OB = 8 blocks (one value per cell), 18 (two values per cell: the logits of the second one in the channels 64 .. 127, its corrections from 128 on, tail_plugin.cpp) or 20 (and the trust of every output pixel from 144 on) or 22 (and 16 features from 160 on).
+// Weights: {k[2], b[2]} of 12 output blocks of U, the full range of the hidden values is [0, 1] (2 groups) | U [dx][dy][k: 4 of s', 2 of g8][n / 2], in units of k x step of s' | E in register order [k][n / 2] | {k[2], b[2]} of E (1 or 3 groups)
+struct V4 { static constexpr int WC = 2, END = WC + 324, WE = END; };
+template <int OB> struct V4E { static constexpr int CE = V4::WE + 3 * OB / 2, ALL = CE + (OB + 7) / 8; };
+// NN output blocks of E from block n0 on: aq = hidden values (u8) of 2 lines x 16 cells
+template <int NN, int OB, int HW, int W, int TG> DFI void v4_out(const uint32_t (&aq)[TG][3][4], const uint4* wt, char* o, int img, int cell, int t, int j, int n0) {
+  int e[TG][NN][4]; UNROLL for (int g = 0; g < TG; ++g) UNROLL for (int n = 0; n < NN; ++n) UNROLL for (int i = 0; i < 4; ++i) e[g][n][i] = MAGIC;
+  UNROLL for (int k = 0; k < 3; ++k) UNROLL for (int n = 0; n < NN; n += 2) { const uint4 b = ldw(wt + (V4::WE + k * (OB / 2) + (n0 + n) / 2) * 32 + t); UNROLL for (int g = 0; g < TG; ++g) { mm<true>(e[g][n], aq[g][k], b.x, b.y); mm<true>(e[g][n + 1], aq[g][k], b.z, b.w); } }
+  UNROLL for (int k = 0; k < NN / 2; ++k) {
+    const int kk = k + n0 / 2; const uint4 c0 = ldw(wt + V4E<OB>::CE * 32 + 8 * kk + j), c1 = ldw(wt + V4E<OB>::CE * 32 + 8 * kk + 4 + j);
+    UNROLL for (int g = 0; g < TG; ++g) UNROLL for (int hf = 0; hf < 2; ++hf) {
+      auto y = [&](int n, int i, uint32_t kf, uint32_t bias) { return fmaf(__int_as_float(e[g][n][2 * hf + i]), __uint_as_float(kf), __uint_as_float(bias)); }; char* p = const_cast<char*>(Word<F16HWC>::template at<OB>(o, img, HW, cell + g * W + 8 * hf, j));
+      *reinterpret_cast<uint2*>(p + Word<F16HWC>::off(kk, HW)) = make_uint2(pk(y(2 * k, 0, c0.x, c0.z), y(2 * k, 1, c0.y, c0.w)), pk(y(2 * k + 1, 0, c1.x, c1.z), y(2 * k + 1, 1, c1.y, c1.w)));
+    }
+  }
+}
 template <int HW, int W, int G, int HF> DFI void ld192_if(bool ok, const char* p, const char* g, uint32_t (&a)[6][4]) {
   UNROLL for (int k = 0; k < 6; ++k) a[k][HF] = a[k][2 + HF] = 0u;
   if (ok) {
@@ -119,7 +133,7 @@ template <int HW, int W, int G, int HF> DFI void ld192_if(bool ok, const char* p
     a[4][HF] = ldgo<O>(g); a[4][2 + HF] = ldgo<O + 16>(g); a[5][HF] = ldgo<O + B>(g); a[5][2 + HF] = ldgo<O + B + 16>(g);
   }
 }
-template <int H, int W>
+template <int H, int W, int OB>
 __global__ __launch_bounds__(32 * SG_W, 1) void k_v4(const char* x, const char* g_, char* o, const uint4* wt, int N) {
   constexpr int NB = 12, TG = 2, HW = H * W, PER = HW / 32, RW = W / 16; SHARED_HEAD(wt, V4::WC, V4::END)
   CHUNKS for (int u = blockIdx.x * SG_W + w; u < N * PER; u += gridDim.x * SG_W) {
@@ -142,15 +156,8 @@ __global__ __launch_bounds__(32 * SG_W, 1) void k_v4(const char* x, const char* 
           aq[g][m >> 1][2 * (m & 1) + hf] = bytes4(fmas(__int_as_float(e[2 * hf]), k0.a0, k0.b0), fmas(__int_as_float(e[2 * hf + 1]), k0.a1, k0.b1), fmas(__int_as_float(f[2 * hf]), k1.a0, k1.b0), fmas(__int_as_float(f[2 * hf + 1]), k1.a1, k1.b1)); }
       }
     }
-    int e[TG][8][4]; UNROLL for (int g = 0; g < TG; ++g) UNROLL for (int n = 0; n < 8; ++n) UNROLL for (int i = 0; i < 4; ++i) e[g][n][i] = MAGIC;
-    UNROLL for (int k = 0; k < 3; ++k) UNROLL for (int n = 0; n < 8; n += 2) { const uint4 b = ldw(wt + (V4::WE + k * 4 + n / 2) * 32 + t); UNROLL for (int g = 0; g < TG; ++g) { mm<true>(e[g][n], aq[g][k], b.x, b.y); mm<true>(e[g][n + 1], aq[g][k], b.z, b.w); } }
-    UNROLL for (int k = 0; k < 4; ++k) {
-      const uint4 c0 = ldw(wt + V4::CE * 32 + 8 * k + j), c1 = ldw(wt + V4::CE * 32 + 8 * k + 4 + j);
-      UNROLL for (int g = 0; g < TG; ++g) UNROLL for (int hf = 0; hf < 2; ++hf) {
-        auto y = [&](int n, int i, uint32_t kk, uint32_t bias) { return fmaf(__int_as_float(e[g][n][2 * hf + i]), __uint_as_float(kk), __uint_as_float(bias)); }; char* p = const_cast<char*>(Word<F16HWC>::template at<8>(o, img, HW, cell + g * W + 8 * hf, j));
-        *reinterpret_cast<uint2*>(p + Word<F16HWC>::off(k, HW)) = make_uint2(pk(y(2 * k, 0, c0.x, c0.z), y(2 * k, 1, c0.y, c0.w)), pk(y(2 * k + 1, 0, c1.x, c1.z), y(2 * k + 1, 1, c1.y, c1.w)));
-      }
-    }
+    v4_out<8, OB, HW, W>(aq, wt, o, img, cell, t, j, 0);
+    if constexpr (OB > 8) { v4_out<8, OB, HW, W>(aq, wt, o, img, cell, t, j, 8); v4_out<OB - 16, OB, HW, W>(aq, wt, o, img, cell, t, j, 16); }
   }
 }
 // fp16 [N][H][W][C] -> s8 C/32 with the step 1 / 127 (look-up and state of an engine without INT8)

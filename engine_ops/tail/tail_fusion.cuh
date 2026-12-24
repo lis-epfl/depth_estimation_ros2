@@ -78,11 +78,11 @@ __global__ __launch_bounds__(32 * ST_W, 1) void k_ufuse
   }
 }
 
-#define I_(FO) template __global__ void k_ufuse<FO, 56, 128>(const void*, const uint4*, void*, int, float, float, const uint4*, int); \
-               template __global__ void k_ufuse<FO, 28, 64>(const void*, const uint4*, void*, int, float, float, const uint4*, int);
+#define I_(FO) template __global__ void k_ufuse<FO, ROWS0, 128>(const void*, const uint4*, void*, int, float, float, const uint4*, int); \
+               template __global__ void k_ufuse<FO, ROWS1, 64>(const void*, const uint4*, void*, int, float, float, const uint4*, int);
 I_(I8C32)
 I_(F16HWC)
-template __global__ void k_ufuse<Q8S, 56, 128>(const void*, const uint4*, void*, int, float, float, const uint4*, int);
+template __global__ void k_ufuse<Q8S, ROWS0, 128>(const void*, const uint4*, void*, int, float, float, const uint4*, int);
 #undef I_
 
 }  // namespace sa

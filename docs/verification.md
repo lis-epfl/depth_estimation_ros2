@@ -1,6 +1,6 @@
 # What was tested, and what was not
 
-All tests of this page were made with network `f9` and its settings ([which version](../README.md#which-version-f9-f8-or-f7)), unless another network is named. That nothing has changed for `f8` and `f7` is a
+All tests of this page were made with network `f9` and its settings ([which version](../README.md#which-version-f10-f9-f8-or-f7)), unless another network is named. That nothing has changed for `f8` and `f7` is a
 [test of its own](#f8-and-f7-the-clouds-of-the-version-before).
 
 **Not tested: a flight.** `f9` has not flown. Also not tested:
@@ -77,7 +77,7 @@ Everything below was done on recordings, with rendered pictures or on the bench.
 
 | Test | Result |
 |---|---|
-| **On the Orin**: the released node and this one, both with their launch files, 30 sets per second, rendered pictures: nothing named, `network:=f8`, `network:=f7`, `columns:=1`, `depth_mode:=refine4`, `depth_mode:=f7` | the same clouds, byte for byte, and the same rate: 14.8 clouds per second with the default (25.7 with `f7`). They are 3 to 8 ms younger: 87 instead of 93 ms |
+| **On the Orin**: the released node and this one, both with their launch files, 30 sets per second, rendered pictures: nothing named (that was `f8` then), `network:=f8`, `network:=f7`, `columns:=1`, `depth_mode:=refine4`, `depth_mode:=f7` | the same clouds, byte for byte, and the same rate: 14.8 clouds per second with the default (25.7 with `f7`). They are 3 to 8 ms younger: 87 instead of 93 ms |
 | `f8` with the default settings, with `columns:=1` and in mode `f7`; `f7`; `refine4`: the released version against this one, 40 sets each of two flights and of the box recording | the clouds are the same, byte for byte (18 of 18 comparisons) |
 | The node with its launch file: nothing named, `network:=f8`, `network:=f7`, 39 different sets | the same clouds, byte for byte. One thing differs on purpose: the node now finds the [lens terms](calibration_and_masks.md) beside the calibration file by itself. For the test both were given the same file |
 | `network:=f9`, as an argument and in the drone's settings file, against the state before the networks could be chosen | the same clouds, byte for byte: the tests of this page hold for it |

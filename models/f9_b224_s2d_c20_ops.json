@@ -1,13 +1,13 @@
 {
- "what": "files of network f9, the fast engine (docs/engines.md): their md5 sums and the version of the kernels (engine_ops/ops_version.h) they belong to",
- "kernels": "r37-090d4af5",
+ "what": "files of network f9, a fast engine (docs/engines.md): their md5 sums and the version of the kernels (engine_ops/ops_version.h) they belong to",
+ "kernels": "r39-72c",
  "md5": {
-  "f9_b224_s2d_c20_ops.onnx": "12f68144e9f24c924b512797c164480d",
+  "f9_b224_s2d_c20_ops.onnx": "3826a6a0972e29273ff131d771e29561",
   "f9_b224_s2d_c20_ops.calib.cache": "fbcfa11f6ef68fcbe80eff6767c07099",
   "f9_b224_s2d_c20_ops.fp16_layers.txt": "d41d8cd98f00b204e9800998ecf8427e",
   "f9_b224_s2d_c20_ops.float_out_layers.txt": "d41d8cd98f00b204e9800998ecf8427e",
   "f9_b224_s2d_c20_ops.stm": "0193a1ce62815b6ddef068a7148dd504",
-  "f9_b224_s2d_c20_ops.orin_trt10.3.plan": "17c461437570703010ae027a63388365",
-  "f9_b224_s2d_c20_look_ops.orin_trt10.3.plan": "c82e04d259053d8be9b3926bb0b213fc"
+  "f9_b224_s2d_c20_ops.orin_trt10.3.plan": "06347de7931ea51539ed659e7e7c5b7b",
+  "f9_b224_s2d_c20_look_ops.orin_trt10.3.plan": "6f2cc57a01c94892b62a59a388e6cca9"
  }
 }

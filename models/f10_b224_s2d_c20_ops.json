@@ -1,0 +1,13 @@
+{
+ "what": "files of network f10, a fast engine (docs/engines.md): their md5 sums and the version of the kernels (engine_ops/ops_version.h) they belong to",
+ "kernels": "r39-72c",
+ "md5": {
+  "f10_b224_s2d_c20_ops.onnx": "54154629b84cf359feb82cd1cbb460bb",
+  "f10_b224_s2d_c20_ops.calib.cache": "88b38109501ae5e46b143db574c2e4c0",
+  "f10_b224_s2d_c20_ops.fp16_layers.txt": "d41d8cd98f00b204e9800998ecf8427e",
+  "f10_b224_s2d_c20_ops.float_out_layers.txt": "d41d8cd98f00b204e9800998ecf8427e",
+  "f10_b224_s2d_c20_ops.stm": "d5a93fc5672dee144bcfa419ce0de177",
+  "f10_b224_s2d_c20_ops.aln": "336daab08bb8089f04a10f029df4fcc7",
+  "f10_b224_s2d_c20_ops.orin_trt10.3.plan": "b71c3a5e1d406e2bced863b946f15eee"
+ }
+}
