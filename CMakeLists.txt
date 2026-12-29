@@ -26,6 +26,7 @@ find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(tf2_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs)
 find_package(yaml-cpp REQUIRED)
@@ -101,7 +102,7 @@ add_executable(depth_estimation_node
   src/depth_estimation_node.cpp
   src/depth_estimation.cpp
 )
-ament_target_dependencies(depth_estimation_node rclcpp rcl_interfaces sensor_msgs geometry_msgs diagnostic_msgs tf2_msgs ament_index_cpp)
+ament_target_dependencies(depth_estimation_node rclcpp rcl_interfaces sensor_msgs geometry_msgs diagnostic_msgs tf2_msgs std_msgs ament_index_cpp)
 target_link_libraries(depth_estimation_node f7_depth ${cpp_typesupport_target})
 add_dependencies(depth_estimation_node ${PROJECT_NAME})
 
@@ -131,6 +132,16 @@ option(BUILD_SURE_OR_SAFE_TEST "Build sure_or_safe_test" OFF)
 if(BUILD_SURE_OR_SAFE_TEST)
   add_executable(sure_or_safe_test test/sure_or_safe_test.cpp)
   target_include_directories(sure_or_safe_test PRIVATE include ${OpenCV_INCLUDE_DIRS})
+endif()
+
+# The cloud for a map of voxels against a model of the fleet's map builder (no ROS, no GPU): map_cloud_test; the poses it is sorted with: pose_store_test; the drones that are
+# taken out, against the map builder's own rule: tracked_drones_test
+option(BUILD_MAP_CLOUD_TEST "Build map_cloud_test, pose_store_test and tracked_drones_test" OFF)
+if(BUILD_MAP_CLOUD_TEST)
+  foreach(name map_cloud_test pose_store_test tracked_drones_test)
+    add_executable(${name} test/${name}.cpp)
+    target_include_directories(${name} PRIVATE include)
+  endforeach()
 endif()
 
 add_executable(fake_cameras src/tools/fake_cameras.cpp)

@@ -312,6 +312,10 @@ class CloudBuilder {
   // Sparse points (CloudOptions::sparse_cell) after the four Window() calls of a set, in one thread because the windows share the cells: takes those out whose cell already has
   // one. xyz, safe_xyz (null: none): where Window() wrote the windows' points; points, safe_points: how many there are, before and after. What stays keeps its order.
   void Thin(const CloudOptions& opt, const std::array<float*, 4>& xyz, const std::array<float*, 4>& safe_xyz, std::array<size_t, 4>* points, std::array<size_t, 4>* safe_points) const;
+  // For the cloud of a map's voxels (map_cloud.hpp), after the four Window() calls of a set and IN PLACE OF Thin(): the sparse points (the points that are only there to end a ray) leave the
+  // windows and are appended to stops (x y z), all of them; what stays in the windows are the readings that may mark. points: how many there are, before and after. Needs sparse_cell > 0
+  // in the Window() calls (else nothing is sparse). The safe points of Window() (safe_xyz) are not kept in step.
+  void Split(const std::array<float*, 4>& xyz, std::array<size_t, 4>* points, std::vector<float>* stops) const;
   size_t last_safe_points() const { return last_safe_[0] + last_safe_[1] + last_safe_[2] + last_safe_[3]; }
 
  private:

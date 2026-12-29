@@ -71,6 +71,24 @@ Everything below was done on recordings, with rendered pictures or on the bench.
 | The same with a second program and other moments, 12 parts | one black picture: own place not free in 2 % of the moments (87 % without the cure). **One half of a picture black: no message;** own place not free in 40 to 43 % with a sharp edge, 2 to 4 % with a soft one |
 | One fogged lens (blurred pictures), the same 15 parts | reported every time; the drone's own place is not free in 19 % of the moments (29 % without the cure), [with more false obstacles on that side](how_it_works.md#a-covered-or-black-camera). In 2,325 sets of normal flight no false alarm |
 
+## The cloud for a map of small voxels
+
+[map_cloud.md](map_cloud.md) holds the numbers. What they rest on:
+
+- **Recordings, not flights:** one flight of four drones (18 December 2026, 99 s judged, all four drones' own recordings) and four flights of one drone with a box and a thin plate (24 December). They were used as tests only; nothing was trained or tuned on them
+  except the three numbers of the zone, which were chosen on the four-drone flight itself.
+- **The real node:** the recorded pictures and the recorded `/tf` were sent to the node of this version in real time, each message when it had arrived on the drone (the pictures 85 ms after their stamp, so that the cloud is finished 0.1 s after the pictures, as on the Orin), beside the fleet's real map builder of December, which told the node its voxels and its drones. An independent review of the changed code found no crash, no race and no difference from the map builder's counting; the edge cases that it found were repaired before these runs.
+- **The map builder:** a replay made of `mapping_util`'s own code. It gives a drone's own maps of that flight in 99.1 % of the voxels, and the maps of the real program, run beside the real node on a desktop computer, in 99.65 %.
+- **Tests without a camera** (`-DBUILD_MAP_CLOUD_TEST=ON`): `map_cloud_test` (564 checks: made-up clouds against a model of the map builder's counting, also with readings exactly on the faces of the voxels), `pose_store_test` (38: the pose between two poses, carried on, another
+  drone's place, and what tf2 does with odd poses), `tracked_drones_test` (14, and 4,800 random decisions against the map builder's own code). They pass on the desktop and on the Orin.
+- **On the Orin** the package builds and the node runs at its pace with the poses of five made-up drones ([what it costs](map_cloud.md#what-it-costs)). The recordings were not played there.
+- **Not tested:** flight; six drones; drones and the box or plate in one recording; `f9` and `f8` with the map builder of December beyond the one row for `f8`; a map builder with other settings than the fleet's.
+
+## Several drones among obstacles (simulation)
+
+Five and six drones roaming among two boxes and two plates, with the fleet's planner and map builder of December built on a desktop computer: with an ideal sensor, in a closed loop through the real map builder and this package's cloud rule and `map_cloud` stage (true ranges), and the network alone on such a scene drawn into
+real pictures. One run of 5 to 10 minutes per case. Results and what was not tested: [fleet_flight.md](fleet_flight.md#five-drones-among-two-boxes-and-two-plates-a-simulation).
+
 ## f8 and f7: the clouds of the version before
 
 `f9` was added beside the networks of the version of 2026-12-21 (commit 10f0a23). Tested on a desktop computer, the first row on the Orin:

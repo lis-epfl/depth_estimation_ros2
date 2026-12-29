@@ -32,6 +32,26 @@ If the build ends with `undefined reference to ...`, delete `build/depth_estimat
 **Does the map builder get the drone's pose from the onboard odometry?** Then write `wait_for_pose: true` into `config/calibration/drone_params.yaml` before you select `f9`: its clouds are there before the pose, and most of them would be thrown away
 ([why](map_builder.md#the-pose)). With motion capture nothing is lost.
 
+## Several drones among obstacles: settings and a simulation (2026-12-29)
+
+No code changed. New page [fleet_flight.md](fleet_flight.md): the settings for a flight of several drones in one place, and a study of five and six drones among four obstacles with the fleet's planner and map builder. What to know:
+
+- **`drones_update.yml` of `swarm-nxt` installs `main`, which is `f8`**: write `version: "f10"` there as long as this version is only on the branch `f10`. And `enable_depth` is `false` by default.
+- With `pose_at_imu: true` (the fleet's setting since 18 December 2026) the pose on `/tf` is in the frame of the calibration: **no `body_from_calib`**. The recordings on which this version was tested were flown like that.
+- Simulated, five drones among two boxes and two plates: nobody touches anything (pairs 0.71 m and more, obstacles 0.42 m), but the roaming jams when goals fall close together, one silent planner stops all the others, and the planner leaves no margin beside obstacles. The cures are outside this package.
+
+## The cloud for the map builder of December (2026-12-25)
+
+The fleet's map builder has voxels of 0.1 m and takes two points for an obstacle since 11 December 2026. **With it the cloud of `f10` as it was on 24 December marks points in free air** (its stop points, and the halo of other drones). New, and on by itself with `f10`: the node sorts the cloud into the map's own voxels
+and takes the other drones out along the line of sight: [map_cloud.md](map_cloud.md). `map_cloud: "false"` in the settings file brings the cloud of 24 December back, bit for bit.
+
+- **Needs** the drone's pose on `/tf` (frame `world`, name `pointcloud_frame_id`), as the map builder does. Without it the node says `map_cloud: NO POSE ...` and sends the old cloud.
+- New parameters: `map_cloud`, `map_frame`, `map_voxel_size`, `map_min_points`, `map_half_xy`, `map_half_z`, `map_pose_wait_ms`, `other_drones`, `gated_drones`, `tracked_topic`, `tracked_timeout_s`, `drone_zone_side`, `drone_zone_along`, `drone_zone_d2` ([parameters.md](parameters.md#the-cloud-for-a-map-of-small-voxels)).
+  The node asks the map builder for its voxels and its drones; nothing has to be set for the fleet's.
+- The package now needs `std_msgs` (part of every ROS 2 installation).
+- `depth_offline`: `--map-poses` and its companions; and **`--cloud node` with `f10` now is the node's cloud** (it confirmed uncertain near readings with 6 neighbours instead of the node's 16 until now).
+- `f8`, `f9` and `f7` are untouched: the same clouds as before. With the map builder of December `f8`'s and `f9`'s uncertain points mark as well, and they have no cure yet ([map_cloud.md](map_cloud.md#f8-and-f9)).
+
 ## Network f10 (2026-12-24)
 
 New, and **the default**: it runs when no `network` is set. `network:=f8`, or `network: "f8"` in `config/calibration/drone_params.yaml`, brings back the version that has flown. It measures small things in the air at their right distance, gives up to 25 clouds per second and has a cloud rule of its own:

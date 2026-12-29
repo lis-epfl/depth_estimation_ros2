@@ -16,10 +16,12 @@
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp/typesupport_helpers.hpp>
+#include <rcl_interfaces/srv/get_parameters.hpp>
 #include <rcl_interfaces/srv/list_parameters.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <tf2_msgs/msg/tf_message.hpp>
 
 #include "depth_estimation_ros2/view_cones.hpp"
@@ -28,6 +30,8 @@
 #include "depth_estimation_ros2/f7_pipeline.hpp"
 #include "depth_estimation_ros2/map_pace.hpp"
 #include "depth_estimation_ros2/msg/camera_info.hpp"
+#include "depth_estimation_ros2/pose_store.hpp"
+#include "depth_estimation_ros2/tracked_drones.hpp"
 #include "depth_estimation_ros2/pose_wait.hpp"
 #include "depth_estimation_ros2/rate_limit.hpp"
 #include "depth_estimation_ros2/srv/get_camera_info.hpp"
@@ -143,6 +147,8 @@ class DepthEstimation : public rclcpp::Node {
   double safe_share_ = 0.1;   // f10: the probability that something stands in front of a stop (sure_or_safe.hpp)
   double covered_voxel_ = 0;           // voxel size [m] of the map builder; 0: pictures that show nothing are not looked for
   CoveredCamera covered_;
+  CoveredCamera covered_unsorted_;     // with map_cloud: the keep points at covered_camera_voxel itself, for a cloud that goes out unsorted
+  bool covered_far_ = false;           // ... and they are in use (the map's voxels are smaller)
 
   // pipeline
   RigCalib rig_;
@@ -228,6 +234,51 @@ class DepthEstimation : public rclcpp::Node {
   std::thread pose_thread_;
   PoseWait::Poses poses_said_ = PoseWait::Poses::kUnknown;                     // what the log has said last ...
   std::chrono::steady_clock::time_point poses_said_at_{}, poses_told_at_{};    // ... and when; the last time on /diagnostics
+  // map_cloud: the cloud for a map of voxels (map_cloud.hpp), with the poses heard on /tf (pose_store.hpp)
+  bool map_cloud_ = false;
+  std::string map_frame_;                      // the map's frame: the parent of the poses on /tf
+  std::vector<std::string> drone_frames_;      // the other drones' frames ... (with drones_auto_, gated_*_ and tracked_*_ under map_mutex_ once the threads run: the map builder's answers change them)
+  bool drones_auto_ = false;                   // ... or (other_drones "names") every frame that is named like the cloud's own with another number
+  bool drones_ask_ = false;                    // other_drones "auto": the map builder's swarm_frames, and none until it has said them
+  bool drones_applied_ = false;                // ... it has, and drone_frames_ are those
+  int swarm_known_ = 0;                        // 1: the map builder has said its swarm_frames (swarm_said_); 2: it has no such list
+  int drones_gen_ = 0;                         // the round of questions about the drones that counts
+  int64_t drones_asked_at_ = 0;
+  int range_said_ = 0;                         // 1: the map builder has said the size of its map; 2: it has no such size
+  int64_t range_asked_at_ = 0;
+  bool gated_ask_ = false, tracked_ask_ = false;   // gated_drones / tracked_topic "auto": the map builder's gated_frames and tracked_topic
+  double tracked_timeout_ = 0.5;
+  std::string tracked_topic_;                  // the topic listened to ("" = none)
+  TrackedDrones tracked_;                      // the drones that are cut out only while relative localisation tracks them (tracked_drones.hpp)
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr sub_tracked_;
+  int drones_said_ = 0;                        // 1: the map builder has said its drones' frames; 2: it has no such parameters
+  void ListenTracked(const std::string& topic);
+  std::string drone_stem_;                     // the cloud's frame without its number ("nxt")
+  double map_wait_ms_ = 15.0;                  // so long a finished set waits for the pose of its stamp
+  PoseStore store_;
+  mutable std::mutex map_mutex_;               // map_opt_, map_frame_ and the drones' frames: the map builder's answers come in another thread
+  MapCloudOptions map_opt_;
+  int map_said_ = 0;                           // 1: the map builder has said its voxels; 2: it has other names for them
+  int64_t map_asked_at_ = 0;
+  rclcpp::Client<rcl_interfaces::srv::GetParameters>::SharedPtr ask_map_;
+  int asked_drones_ = 0;                       // how many of the three questions about the drones are out
+  std::vector<std::string> swarm_said_;        // the map builder's swarm_frames ...
+  std::string builder_frame_;                  // ... and its own agent_frame (which is no other drone)
+  MapCloud map_stage_;                         // (publishing thread only, as the next two lines)
+  std::vector<float> stops_xyz_, map_xyz_;
+  std::vector<std::string> drones_now_;
+  std::atomic<uint64_t> map_sorted_{0}, map_unsorted_{0}, map_places_{0}, map_in_zone_{0}, map_single_{0};   // since the last report: clouds with and without a pose, drones' places used, readings in zones, single points
+  std::atomic<uint64_t> map_carried_{0};       // ... and clouds sorted with a pose that was carried on
+  std::atomic<uint64_t> map_untracked_{0};     // ... and drones' places left unused, because the drone is not tracked
+  std::atomic<uint64_t> map_left_out_{0};      // ... and clouds left out, because their pose was late by more than kCarry
+  static constexpr int64_t kCarry = 30000000;  // so far beyond its newest pose the drone's own pose is carried on [ns]
+  static constexpr int64_t kFlowing = 300000000;   // poses come: the newest one is nearer to the cloud's stamp than this [ns]
+  std::mutex pose_mutex_;
+  std::condition_variable cv_pose_;            // a pose of the cloud's frame has come
+  // The other drones' frames among the frames heard (PoseLoop)
+  bool IsOtherDrone(const std::string& frame) const;
+  void AskMap();
+  void AskDrones();
   // Publishing thread -> calibration alarm, about once per second: the result whose cloud is out, with its images. Nobody waits for the alarm's thread, and
   // it has an image buffer of its own, so the clouds and their times are the same with and without it
   std::unique_ptr<CalibrationWatch> calib_watch_;

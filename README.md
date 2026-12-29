@@ -57,7 +57,7 @@ cloud holds the same points as in the version of 2026-12-21. Some things are new
 
 ## Before you fly
 
-Go through this list before every first flight of the day and after every update. It is written for `f9`. With `f8` and `f7` it holds as well, with these differences: the body mask is the common one (item 3: better set
+Go through this list before every first flight of the day and after every update. **For a flight of several drones with `f10`, go through [docs/fleet_flight.md](docs/fleet_flight.md) as well**: what to set in `swarm-nxt` so that the drones get this version at all, and the lines that the log must show. It is written for `f9`. With `f8` and `f7` it holds as well, with these differences: the body mask is the common one (item 3: better set
 `body_mask:=own`), there is no `own_reading_rule` (item 4) and no limit `max_rate` (item 2: they are slower than the cameras anyway), and a covered lens is not named: only `HARDLY ANY DEPTH` comes, and the
 uncertain readings behind it stay in the cloud (item 7).
 
@@ -74,8 +74,11 @@ uncertain readings behind it stay in the cloud (item 7).
    - *Calibrate again* means: fly once **without the depth** (in the inventory `enable_cameras=true enable_depth=false`; the planner's map is then empty, so by hand or in an empty room), after 20 seconds of standing still on
      the ground. Then run `ansible-playbook drones_selfcalib.yml -e selfcalib_window=600` in the folder `ansible` of `swarm-nxt` (600 seconds: the whole flight; without it only the first 90 count), and start everything again.
 
-2. **The map builder is ready for the clouds.** ([why, and the patches](docs/map_builder.md)) All of this was tested with the fleet's `multi_agent_pkgs` of 24 April 2026 (commit c8e606a). **`swarm-nxt` puts a newer version on the
-   drones (`planner_version`), which was not available for the tests**: [check first](docs/map_builder.md) whether the same holds there.
+2. **The map builder is ready for the clouds.** ([why, and the patches](docs/map_builder.md)) The items of this point were tested with the fleet's `multi_agent_pkgs` of 24 April 2026 (commit c8e606a). **The drones have a newer one since 11 December 2026: voxels of 0.1 m, two points for an obstacle.
+   With it the clouds of this package need `map_cloud`** (the next point, and [docs/map_cloud.md](docs/map_cloud.md)); `f8` and `f9` have no such cure and mark points in free air there.
+   - **`f10`: the cloud is sorted into the map's voxels (`map_cloud`, on by itself).** It needs the drone's pose on `/tf`, in the map builder's frame and under the name `pointcloud_frame_id`, which is what the map builder uses itself. After the start the log must say
+     `map_cloud: the map builder /map_builder_node_0 has voxels of 0.10 m, 2 points for an obstacle, frame 'world': as set here` and name the drones that it cuts out; with `verbose: true` every 5 s `map_cloud: 125 of 125 clouds sorted ...`. **Do not take off after `map_cloud: NO POSE ...`**: without the pose the
+     cloud goes out as it was until 24 December, and this map builder then marks points in free air (in the flight of four drones of 18 December: an obstacle voxel in free space in 21 % of the clouds, within 2 m of the drone in 15 %; 5 % of the drone's own next second of flight blocked).
    - **Look up two of its settings on the running drone** (in a terminal on the drone; `_0` = its place in the list `[drones]` of the inventory, counted from 0: **not** the 3 of `nxt3`. `ros2 node list` shows the name). `ros2 param get /map_builder_node_0 voxel_size` (April: 0.2): `covered_camera_voxel` of this node must be the same number.
      `ros2 param get /map_builder_node_0 min_points_per_voxel` (April: 10): with 8 or less, single safe points can become false obstacles, above all on the side of a covered camera.
    - **Cure its faults first.** The fleet's map builder can end in the middle of a flight. The planner then flies on with the last map, and it can stand still for 2 seconds or more ([why](docs/map_builder.md#first-two-faults-of-its-own)). The estimate is 2 of 100 flights of 5 minutes (seen once in tests with
@@ -239,6 +242,7 @@ Good signs at the start: `Network: f9 (...)`, `Fast engine: self-test passed`, `
 | `A PICTURE THAT SHOWS NOTHING (cam1)`, `A CAMERA PAIR MEASURES NEXT TO NOTHING` | lens covered, fogged or dirty, or no light: blind on that side. The second message alone can also mean that a camera was turned by a hit (two pairs), or that the calibration file belongs to another drone (three or four pairs) | land; look at the lenses, the light and the mounting of the cameras |
 | `HARDLY ANY DEPTH in a camera's window` | fewer than 2 % of a camera's pixels are trusted: too dark or bright, dirty lens, blank walls, wrong mask | on the ground: find the cause. In flight: land |
 | `THE NETWORK'S OUTPUT IS BROKEN` | the network returned no numbers; that set gives **no cloud** | land; restart the node; if it comes again, use `network:=f8` and report it |
+| `map_cloud: NO POSE of 'nxt3' in 'world' on /tf for ... clouds` | `f10`: the cloud cannot be sorted into the map's voxels, because the drone's pose does not come on `/tf` under these two names. It goes out as it was until 24 December, and a map with voxels of 0.1 m marks points in free air | do not take off; find out why the pose is missing or how its frames are called (`map_frame`, `pointcloud_frame_id`): [docs/map_cloud.md](docs/map_cloud.md#the-pose) |
 | `NO CLOUD for 1.2 s: <reason>`, `NO CLOUD yet: <reason>` | **no clouds**; the line names the silent camera or the step that is stuck. The map gets old | hold or land; check the camera, its cable and the driver; if the GPU hangs, restart the node |
 | `NO MAP for 1.2 s from ...`, `NO MAP yet from ...`, `NO MAP BUILDER` | the clouds go out, but no maps come: the map builder has ended, it hangs, it does not run, or it has no pose of the drone. **The planner flies on with the last map** | in flight: hold or land, and never start the map builder again. On the ground: look at the pose, else start it again |
 | `Map builder ...: IT CAN END IN FLIGHT ...` | the map builder does not say that its fault is cured; the node stays at 15 clouds per second | put `docs/map_builder_faults.patch` into it ([how](docs/map_builder.md#first-two-faults-of-its-own)) |
@@ -263,6 +267,8 @@ Fewer clouds than expected: is the GPU clock at 612 MHz while the node runs (`ca
 |---|---|
 | Every parameter, launch argument, topic | [docs/parameters.md](docs/parameters.md) |
 | What the map builder and the planner must do, and why | [docs/map_builder.md](docs/map_builder.md) |
+| **Several drones among obstacles: every setting in one place (swarm-nxt, planner, this node), and a simulation of five drones** | [docs/fleet_flight.md](docs/fleet_flight.md) |
+| The map builder of December 2026 (voxels of 0.1 m, two points): the cloud that fits it, other drones, the tests on the recordings of 18 and 24 December | [docs/map_cloud.md](docs/map_cloud.md) |
 | Calibration, body masks, settings for one drone | [docs/calibration_and_masks.md](docs/calibration_and_masks.md) |
 | What it cannot see, with numbers | [docs/limits.md](docs/limits.md) |
 | Every message and what to do | [docs/messages.md](docs/messages.md) |

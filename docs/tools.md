@@ -31,6 +31,7 @@ ros2 run depth_estimation_ros2 depth_offline --models models --network f9 --mode
 ```
 
 `--cloud node` gives **the cloud that the node publishes on the drone** with this network (`f8` when none is named). Without it the tool writes trusted readings only (from trust 0.9 on).
+(Until 2026-12-25 this was not true for `f10`: the tool let 6 of the 24 neighbours confirm an uncertain near reading, the node 16, so its clouds held about 2 % more marking points than the node's. Now both take the same number, and `--safe-support` changes it.)
 Leave out `--mask-dir` for a drone without a mask; add `--lens-terms <file>` if the drone uses lens terms (the node finds that file by itself, this tool only tells you when you forgot it).
 
 It writes for every set `<name>_cloud.bin` (float32, x y z per point), `_q.bin` (18 / distance, four windows of 264 x 264 pixels), `_trust.bin` and `_state.bin` (0 nothing, 1 measured, 2 copied from a neighbour).
@@ -44,6 +45,8 @@ It writes for every set `<name>_cloud.bin` (float32, x y z per point), `_q.bin` 
 | `--self-test` | the start check of `f9` (needs `--images` or `--list` as well) |
 | `--second-look` | as the parameter `second_look` |
 | `--view 4 --calib ... --mask-dir ...` | prints how much the body masks hide and the view that `camera_info_vfov_deg: 0.0` would report, and ends |
+| `--map-poses <file>` | with `--cloud node` and `f10`: [the cloud for a map of small voxels](map_cloud.md), as the node sends it with these poses. One line per picture set: `x y z qx qy qz qw` of the drone in the map's frame, then `x y z` of every other drone that is to be taken out; `-` = no pose for this set (the cloud as without the option) |
+| `--map-voxel 0.1`, `--map-min-points 2`, `--map-half-xy 5.3`, `--map-half-z 2.3`, `--zone-side 0.35`, `--zone-along 0.35`, `--zone-d2 0.05` | as the node's parameters `map_voxel_size` ... `drone_zone_d2` |
 
 All options are described at the top of `src/tools/depth_offline.cpp`.
 

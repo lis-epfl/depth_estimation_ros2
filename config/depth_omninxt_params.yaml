@@ -73,6 +73,31 @@ depth_estimation_node:
     # f10 needs no rule by the surfaces around: it gives every distance a probability, and an uncertain ray ends where the network calls it free with 90 %. From the settings
     # above it uses safe_fill_radius, safe_near_range, safe_sparse_cell, safe_share and covered_camera_voxel; the others change nothing with it (docs/how_it_works.md).
 
+    # ---------------------------------------------------------------------------------------------- the cloud for a map of small voxels (docs/map_cloud.md)
+    # [f10] A map builder that takes 2 points in a voxel of 0.1 m for an obstacle (the fleet's since 2026-12-11) also marks the points that shall only END its rays.
+    # So the node sorts the cloud into the map's own voxels, with the drone's pose on /tf: a voxel with map_min_points readings or more keeps them, every other voxel
+    # that holds something gets ONE point (it ends the rays and marks nothing). Needed: the pose of pointcloud_frame_id in map_frame on /tf, the one the map builder
+    # uses itself. The log says how many clouds were sorted, and warns when the pose is missing.
+    # map_cloud: "auto"          # "auto" = on with f10 | "true" | "false" (the cloud as it was until 2026-12-24)
+    # map_frame: "world"
+    # map_voxel_size: 0.1        # the map builder's voxel_size and min_points_per_voxel. The node asks it for them, and what it answers counts
+    # map_min_points: 2
+    # map_half_xy: 5.3           # [m] the part of the map around the drone that is sorted (the fleet's map: 10 x 10 x 4 m)
+    # map_half_z: 2.3
+    # map_pose_wait_ms: 15.0     # so long a finished cloud waits for the pose of its stamp (it is there as a rule: it comes 10 ms after its stamp); with
+    #                            # wait_for_pose: true up to 0.2 s. A pose that is up to 30 ms late is carried on; later than that, the cloud is left out
+    # The other drones: a reading within drone_zone_side of the line of sight through another drone's place, and within drone_zone_along + drone_zone_d2 x (its
+    # distance)^2 of that place along the line, only ends rays. Which drones: those the map builder cuts out itself.
+    # other_drones: ["auto"]     # "auto" = the map builder's swarm_frames (none before it has answered, and none beside a map builder without such a list: a drone that
+    #                            # it leaves in the cloud must not be taken out here); or the frames: ["nxt1", "nxt6"]; ["names"] = every frame on /tf named like this
+    #                            # drone's with another number (for tests without a map builder); ["none"] = no drone is taken out here
+    # gated_drones: ["auto"]     # drones that are taken out only while relative localisation tracks them: "auto" = the map builder's gated_frames
+    # tracked_topic: "auto"      # where the tracked ones are listed (std_msgs/String): "auto" = the map builder's tracked_topic
+    # tracked_timeout_s: 0.5     # a list older than this counts for nothing (the map builder's value is taken when it says one)
+    # drone_zone_side: 0.35      # [m]
+    # drone_zone_along: 0.35     # [m]
+    # drone_zone_d2: 0.05        # [1/m]: at 4 m the zone reaches 1.15 m before and behind the drone, at 2 m 0.55 m
+
     # TensorRT engine built on this machine by scripts/download_models.py (or scripts/build_engine.py). Default: the depth mode's engine
     # in the models folder (the launch file passes <package>/models): f10_b224_s2d_c20_ops.plan for f10 and f9_b224_s2d_c20_ops.plan for f9 (the fast engines), f8_b224_s2d_c20.plan for f8 (at twice
     # the column rate), <network>_b224_s2d.plan at the standard rate, <network>_b224_s2d_t6s.plan for refine4. A file f10_*_ops.plan given here counts as network f10, any other *_ops.plan as f9.

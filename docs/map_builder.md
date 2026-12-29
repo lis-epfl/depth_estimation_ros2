@@ -4,8 +4,8 @@ The depth node only publishes clouds. Whether an obstacle ends up in the drone's
 ([which version](../README.md#which-version-f10-f9-f8-or-f7)).
 
 **For which version this page is true.** Everything here was read, measured and patched in the repository `multi_agent_pkgs` as of 24 April 2026 (commit c8e606a): the map builder `mapping_util` with voxels of 0.2 m, and the planner
-`multi_agent_planner`. **`swarm-nxt` puts a newer version on the drones**: commit abc64cc (`planner_version` in `group_vars/all`, October 2026). It was not available for these tests. A description of it speaks of voxels of 0.1 m and
-of rays only towards the points. So before you trust a number or a patch from this page, look at the version on your drone. Its settings can be read while it runs (0 = the drone's place in the list `[drones]` of the inventory, counted from 0, not the 3 of `nxt3`; `ros2 node list` shows the name):
+`multi_agent_planner`. **Since 11 December 2026 the drones have a newer map builder** (branch `swarm-nxt`; read at commit 36d6b6d of 23 December): voxels of 0.1 m, **two** points for an obstacle, a counter from -2 to +2. **What it does with the clouds of this package, and what the node
+does about it, is on a page of its own: [map_cloud.md](map_cloud.md).** The numbers of this page were not repeated with it. So before you trust a number or a patch from this page, look at the version on your drone. Its settings can be read while it runs (0 = the drone's place in the list `[drones]` of the inventory, counted from 0, not the 3 of `nxt3`; `ros2 node list` shows the name):
 
 ```bash
 ros2 param get /map_builder_node_0 voxel_size

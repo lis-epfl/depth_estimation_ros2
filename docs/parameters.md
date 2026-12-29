@@ -71,7 +71,7 @@ over the default in the code. Launch arguments are given with `:=`, entries in a
 | `wait_for_pose` | `false` | `true`: a finished cloud waits until a pose of the frame `pointcloud_frame_id` with its stamp or a later one has come on `/tf`, 0.2 s at most. **Set it when the pose comes from the onboard odometry** ([why](map_builder.md#wait-for-the-pose)). While no pose comes at all, nothing waits. Only the cloud of all cameras waits (`combined_pointcloud_topic`) |
 | `publish_combined_pointcloud` | `true` | the cloud of all cameras |
 | `combined_pointcloud_topic` | `/depth/pointcloud/combined` | its topic |
-| `publish_camera_pointclouds` | `false` | one cloud per camera as well |
+| `publish_camera_pointclouds` | `false` | one cloud per camera as well (with [`map_cloud`](#the-cloud-for-a-map-of-small-voxels): the readings only, without the points that end rays) |
 | `camera_pointcloud_topic_prefix` | `/depth/pointcloud/cam_` | their topics: this and 0 .. 3 |
 
 `trust_min` 0.7 was chosen with a replay of a flight of three drones through the fleet's map builder: with 0.9 the map shows a fifth less structure; with 0.5 it holds three times as many voxels that a stricter setting
@@ -97,6 +97,23 @@ The defaults belong together: they were chosen as one set, for `f9`. With `f8` a
 | `safe_sparse_edge` | `true` | thin the safe values that replace a trusted reading beside a nearer edge |
 | `safe_sparse_weak`, `safe_sparse_fill` | `false`, `false` | thin the safe values that rest on little / all safe values |
 | `covered_camera_voxel` | `f9`: `0.2`; else `0.0` | voxel size of the map builder in metres; used while a camera shows nothing ([covered camera](how_it_works.md#a-covered-or-black-camera)). `0.0` = off, else 0.05 to 1.0 |
+
+## The cloud for a map of small voxels
+
+With `f10` the node sorts the cloud into the voxels of the map builder: what, why and the tests are in [map_cloud.md](map_cloud.md). All of these are parameters of the settings file, none is a launch argument.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `map_cloud` | `"auto"` | `"auto"`: on with `f10`. `"true"`: also with `f9` (never run). `"false"`: the cloud as it was until 2026-12-24. Write the quotation marks: the value is a word |
+| `map_frame` | `"world"` | the map's frame, the parent of the drone's pose on `/tf`; the map builder's `world_frame` is taken when it says one |
+| `map_voxel_size`, `map_min_points` | `0.1`, `2` | the map builder's `voxel_size` and `min_points_per_voxel`. The node asks it, and what it answers counts; set them only for a map builder that does not answer |
+| `map_half_xy`, `map_half_z` | `5.3`, `2.3` | metres around the drone that are sorted (1 to 12, 0.5 to 6) |
+| `map_pose_wait_ms` | `15.0` | so long a finished cloud waits for the pose of its stamp (0 to 100) |
+| `other_drones` | `["auto"]` | the frames of the other drones. `"auto"`: the map builder's `swarm_frames`, and no drone before it has answered or when it has no such list. `["names"]`: every frame on `/tf` named like `pointcloud_frame_id` with another number, whatever the map builder does (for tests without one). `["none"]`: no drone is taken out by the node |
+| `gated_drones` | `["auto"]` | drones that are taken out only while relative localisation tracks them. `"auto"`: the map builder's `gated_frames`; `["none"]`: none |
+| `tracked_topic` | `"auto"` | the topic that lists the tracked drones (`std_msgs/String`, names separated by blanks). `"auto"`: the map builder's `tracked_topic` |
+| `tracked_timeout_s` | `0.5` | a list older than this counts for nothing; the map builder's value is taken when it says one |
+| `drone_zone_side`, `drone_zone_along`, `drone_zone_d2` | `0.35`, `0.35`, `0.05` | the zone around another drone in which readings only end rays: metres beside the line of sight, metres before and behind the drone, and metres more per square metre of its distance |
 
 ## Network and engine
 

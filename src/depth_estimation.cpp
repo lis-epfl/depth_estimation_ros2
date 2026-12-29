@@ -134,6 +134,10 @@ DepthEstimation::DepthEstimation(const rclcpp::NodeOptions& options) : Node("dep
   if (cloud_opt_.safe_fill_radius > 0) pub_safe_ = create_publisher<sensor_msgs::msg::PointCloud2>("/depth/pointcloud/safe_points", rclcpp::QoS(2));
   listen_ = listen_ && pub_combined_ && max_rate_ > 0 && could_ > max_rate_;                  // (else there is nothing to gain)
   wait_for_pose_ = wait_for_pose_ && pub_combined_;
+  if (map_cloud_ && !(pub_combined_ && cloud_opt_.sparse_cell > 0.f && (cloud_opt_.sure_rule || cloud_opt_.own_rule))) {
+    RCLCPP_WARN(get_logger(), "map_cloud is not used: it sorts the points that only end rays (safe_cloud with network f10 or f9, safe_sparse_cell above 0), and this cloud has none");
+    map_cloud_ = false;
+  }
   if (calib_watch_ || pub_combined_) pub_diagnostics_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>("/diagnostics", rclcpp::QoS(10));
   srv_info_ = create_service<depth_estimation_ros2::srv::GetCameraInfo>(
       "~/get_camera_info", std::bind(&DepthEstimation::OnCameraInfo, this, std::placeholders::_1, std::placeholders::_2));
@@ -145,13 +149,27 @@ DepthEstimation::DepthEstimation(const rclcpp::NodeOptions& options) : Node("dep
     pub_thread_ = std::thread(&DepthEstimation::PublishLoop, this);
     if (calib_watch_) alarm_thread_ = std::thread(&DepthEstimation::AlarmLoop, this);
     Subscribe();
-    if (wait_for_pose_) {
+    if (wait_for_pose_ || map_cloud_) {
       rclcpp::SubscriptionOptions o;
       o.callback_group = pose_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
       sub_poses_ = create_subscription<tf2_msgs::msg::TFMessage>("/tf", rclcpp::QoS(100), [](tf2_msgs::msg::TFMessage::ConstSharedPtr) {}, o);   // (as the map builder's own listener)
       pose_thread_ = std::thread(&DepthEstimation::PoseLoop, this);
-      RCLCPP_INFO(get_logger(), "wait_for_pose: a finished cloud goes out when a pose of '%s' with its stamp or a later one has come on /tf, after %.0f ms at the latest (README \"Before you fly\")",
-                  frame_id_.c_str(), 1e-6 * PoseWait::kLongest);
+      if (wait_for_pose_)
+        RCLCPP_INFO(get_logger(), "wait_for_pose: a finished cloud goes out when a pose of '%s' with its stamp or a later one has come on /tf, after %.0f ms at the latest (README \"Before you fly\")",
+                    frame_id_.c_str(), 1e-6 * PoseWait::kLongest);
+      if (map_cloud_) {
+        std::string others = drones_ask_ ? "those that the map builder cuts out; it is asked, and until it has answered none" : drones_auto_ ? "every frame '" + drone_stem_ + "<number>' on /tf" : drone_frames_.empty() ? "none" : "";
+        for (const std::string& f : drone_frames_) others += (others.empty() ? "'" : ", '") + f + "'";
+        RCLCPP_INFO(get_logger(), "map_cloud: with the pose of '%s' in '%s' (/tf) the cloud is sorted into the map's voxels of %.2f m: a voxel with %d or more readings keeps them, any other voxel that "
+                    "holds something gets one point, which ends the map's rays and marks nothing. Other drones (%s): readings within %.2f m of the line of sight through their place and "
+                    "%.2f m + %.2f d^2 along it only end rays (docs/map_cloud.md)", frame_id_.c_str(), map_frame_.c_str(), map_opt_.voxel, map_opt_.min_points, others.c_str(), map_opt_.zone_side,
+                    map_opt_.zone_along, map_opt_.zone_d2);
+        if (map_opt_.min_points < 2)
+          RCLCPP_WARN(get_logger(), "map_cloud: map_min_points is 1: a map that takes ONE point in a voxel for an obstacle marks every point that shall only end its rays, and no sorting helps");
+        if (frame_id_ == map_frame_)
+          RCLCPP_INFO(get_logger(), "map_cloud: the cloud's frame is the map's frame ('%s'): the cloud is sorted as it is, no pose is looked for, and no other drone is taken out here (where this "
+                      "drone stands is not known)", map_frame_.c_str());
+      }
     }
     report_timer_ = create_wall_timer(std::chrono::seconds(5), std::bind(&DepthEstimation::Report, this));
     start_at_ = SteadyNs();
@@ -162,6 +180,7 @@ DepthEstimation::DepthEstimation(const rclcpp::NodeOptions& options) : Node("dep
       } catch (const std::exception&) {                                                        // (not installed here: another map builder than that of the fleet is used, or none)
       }
       listen_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+      if (map_cloud_ && !tracked_topic_.empty()) ListenTracked(tracked_topic_);            // (a topic set by hand; the map builder's own one is heard once it has said it)
       maps_timer_ = create_wall_timer(std::chrono::milliseconds(250), std::bind(&DepthEstimation::WatchMaps, this), listen_group_);
       listen_timer_ = create_wall_timer(std::chrono::seconds(1), [this] {
         try {
@@ -345,6 +364,57 @@ void DepthEstimation::DeclareParameters() {
                                                                                // its 34 ms of today leave the map builder 33 ms per cloud this way and the graphics processor a reserve (map_pace.hpp)
   // Hold a finished cloud until the drone's pose for its stamp has arrived (pose_wait.hpp): for a map builder that throws clouds without a pose away
   wait_for_pose_ = declare_parameter<bool>("wait_for_pose", false);
+  // The cloud for a map of voxels (map_cloud.hpp, docs/map_builder.md): with the pose of the cloud's frame from /tf the points are sorted into the map's own voxels. A voxel keeps its
+  // readings when it has map_min_points of them; any other voxel that holds something gets ONE point, which ends the map's rays and marks nothing. And the readings in the zone of
+  // another drone whose place is known only end rays. auto: with network f10
+  {
+    const std::string on = declare_parameter<std::string>("map_cloud", "auto");
+    if (on != "auto" && on != "true" && on != "false") throw std::runtime_error("map_cloud must be auto, true or false");
+    map_cloud_ = on == "true" || (on == "auto" && f10_);
+    map_frame_ = declare_parameter<std::string>("map_frame", "world");                       // the map's frame: the parent frame of the poses on /tf
+    map_opt_.voxel = declare_parameter<double>("map_voxel_size", 0.1);                       // the map builder's voxel_size and min_points_per_voxel; what it says itself counts (it is asked)
+    map_opt_.min_points = static_cast<int>(declare_parameter<int>("map_min_points", 2));
+    map_opt_.half_xy = declare_parameter<double>("map_half_xy", 5.3);                        // [m] the part of the map around the drone that is sorted (the fleet's window: 10 x 10 x 4 m)
+    map_opt_.half_z = declare_parameter<double>("map_half_z", 2.3);
+    // Another drone's zone: readings within drone_zone_side of the line of sight through its place and within drone_zone_along + drone_zone_d2 d^2 of that place along the line (d: its
+    // distance) only end rays. Measured on the four-drone flight of 18 December 2026 (docs/map_builder.md): what the network reads of a drone lies within 0.2 m of that line, and along
+    // it the range noise grows with the square of the distance
+    map_opt_.zone_side = declare_parameter<double>("drone_zone_side", 0.35);
+    map_opt_.zone_along = declare_parameter<double>("drone_zone_along", 0.35);
+    map_opt_.zone_d2 = declare_parameter<double>("drone_zone_d2", 0.05);
+    map_wait_ms_ = declare_parameter<double>("map_pose_wait_ms", 15.0);                      // so long a finished image set waits for the pose of its stamp
+    // The other drones: their frames on /tf (children of map_frame). "auto": the drones that the map builder cuts out of the cloud itself (its swarm_frames; it is asked). Until it has
+    // answered, and beside a map builder that has no such list, NO drone is taken out here: a reading in a zone cannot mark any more, so a drone that the map builder would leave in the
+    // cloud must not be taken out. "names": every frame that is named like the cloud's own frame with another number (nxt3 -> nxt1, nxt10, ..), whatever the map builder does (for
+    // tests without one); "none": no zones; else the frames themselves
+    drone_frames_ = declare_parameter<std::vector<std::string>>("other_drones", std::vector<std::string>{"auto"});
+    drones_ask_ = drone_frames_.size() == 1 && drone_frames_[0] == "auto";
+    drones_auto_ = drone_frames_.size() == 1 && drone_frames_[0] == "names";
+    // Drones that are placed through relative localisation only: the map builder cuts them out of the cloud only while they are tracked (its gated_frames, announced on its
+    // tracked_topic), and so does this node (tracked_drones.hpp). "auto": as the map builder says; "none" / "": no drone is gated, no topic
+    std::vector<std::string> gated = declare_parameter<std::vector<std::string>>("gated_drones", std::vector<std::string>{"auto"});
+    tracked_topic_ = declare_parameter<std::string>("tracked_topic", "auto");
+    tracked_timeout_ = declare_parameter<double>("tracked_timeout_s", 0.5);
+    gated_ask_ = gated.size() == 1 && gated[0] == "auto";
+    tracked_ask_ = tracked_topic_ == "auto";
+    if (gated_ask_ || (gated.size() == 1 && (gated[0] == "none" || gated[0].empty()))) gated.clear();
+    if (tracked_ask_ || tracked_topic_ == "none") tracked_topic_.clear();
+    if (!(tracked_timeout_ > 0 && tracked_timeout_ <= 10)) throw std::runtime_error("tracked_timeout_s must be more than 0 and at most 10");
+    tracked_.Set(gated, tracked_timeout_);
+    if (drones_auto_ || drones_ask_ || (drone_frames_.size() == 1 && (drone_frames_[0] == "none" || drone_frames_[0].empty()))) drone_frames_.clear();
+    size_t digits = frame_id_.size();
+    while (digits > 0 && std::isdigit(static_cast<unsigned char>(frame_id_[digits - 1]))) --digits;
+    drone_stem_ = frame_id_.substr(0, digits);
+    if (digits == frame_id_.size() || digits == 0) drones_auto_ = false;                     // (a frame without a number at its end, or nothing but a number: no others can be told from it)
+    if (!(map_opt_.voxel >= 0.02 && map_opt_.voxel <= 1) || map_opt_.min_points < 1 || map_opt_.min_points > 255) throw std::runtime_error("map_voxel_size must be 0.02 to 1 m, map_min_points 1 to 255");
+    if (!(map_opt_.half_xy >= 1 && map_opt_.half_xy <= 12 && map_opt_.half_z >= 0.5 && map_opt_.half_z <= 6)) throw std::runtime_error("map_half_xy must be 1 to 12 m, map_half_z 0.5 to 6 m");
+    if (!(map_opt_.zone_side >= 0 && map_opt_.zone_side <= 2 && map_opt_.zone_along >= 0 && map_opt_.zone_along <= 2 && map_opt_.zone_d2 >= 0 && map_opt_.zone_d2 <= 0.5))
+      throw std::runtime_error("drone_zone_side and drone_zone_along must be 0 to 2 m, drone_zone_d2 0 to 0.5 per m");
+    if (!(map_wait_ms_ >= 0 && map_wait_ms_ <= 100)) throw std::runtime_error("map_pose_wait_ms must be 0 to 100");
+    if (MapCloud::Fit(&map_opt_))
+      RCLCPP_WARN(get_logger(), "map_cloud: so many voxels of %.2f m cannot be sorted: only %.1f m to the sides and %.1f m up and down are (map_half_xy, map_half_z)", map_opt_.voxel, map_opt_.half_xy,
+                  map_opt_.half_z);
+  }
   info_hfov_deg_ = declare_parameter<double>("camera_info_hfov_deg", 110.0);
   info_vfov_deg_ = declare_parameter<double>("camera_info_vfov_deg", 100.0);
   info_tilt_deg_ = declare_parameter<double>("camera_info_tilt_deg", 8.0);
@@ -508,7 +578,10 @@ void DepthEstimation::Load() {
       hold[k] = keep[k].empty() || keep[k].isContinuous() ? keep[k] : keep[k].clone();
       mask[k] = hold[k].empty() ? nullptr : hold[k].data;
     }
-    covered_.Init(rig_, view_, mask, covered_voxel_);
+    covered_.Init(rig_, view_, mask, map_cloud_ ? std::min(covered_voxel_, map_opt_.voxel) : covered_voxel_);   // (map_cloud: a keep point for every voxel of the map on the way; they are sorted like the stops)
+    // ... and for a cloud that goes out unsorted the keep points at covered_camera_voxel itself, as before: those at the map's finer pitch would come two to a voxel there and mark
+    covered_far_ = map_cloud_ && covered_voxel_ > 0 && map_opt_.voxel < covered_voxel_;
+    if (covered_far_) covered_unsorted_.Init(rig_, view_, mask, covered_voxel_);
   }
   if (max_rate_ > 0) {
     double best = 1e9;                                                         // the first sets after the start take longer
@@ -975,10 +1048,30 @@ void DepthEstimation::PoseLoop() {
         for (const auto& t : msg.transforms) {
           const auto& p = t.transform.translation;
           const auto& q = t.transform.rotation;
-          if (t.child_frame_id != frame_id_) continue;                          // (the very name: "/nxt3" is not "nxt3" for the map builder either)
-          if (std::isnan(p.x + p.y + p.z) || !(std::fabs(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w - 1) < 0.01)) continue;   // (tf2 takes no such pose, so the map builder has none)
+          // As tf2 takes them, so that the node has a pose exactly when the map builder has one (checked against tf2 of ROS 2 Humble): a name with one slash in front is the name
+          // without it; a quaternion of any length is made one of length one; a pose with a number that is none is not taken
+          std::string bare_child, bare_parent;
+          const std::string& child = !t.child_frame_id.empty() && t.child_frame_id[0] == '/' ? (bare_child = t.child_frame_id.substr(1)) : t.child_frame_id;
+          const std::string& parent = !t.header.frame_id.empty() && t.header.frame_id[0] == '/' ? (bare_parent = t.header.frame_id.substr(1)) : t.header.frame_id;
+          const bool own = child == frame_id_;
+          if (!own && !(map_cloud_ && IsOtherDrone(child))) continue;
+          const double length2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+          if (!std::isfinite(p.x + p.y + p.z) || !std::isfinite(length2) || !(length2 > 1e-18)) continue;
+          if (map_cloud_) {                                                     // for the cloud of the map's voxels: the poses themselves, of the map's frame only
+            bool in_map;
+            { std::lock_guard<std::mutex> lock(map_mutex_); in_map = parent == map_frame_; }
+            if (in_map) {
+              const double pos[3] = {p.x, p.y, p.z}, rot[4] = {q.x, q.y, q.z, q.w};
+              if (!store_.Add(child, Ns(t.header.stamp), pos, rot) && own) continue;   // (a pose from the past: tf2 does not take it, so it is no pose for a cloud either)
+            }
+          }
+          if (!own) continue;
           poses_.Heard(Ns(t.header.stamp), SteadyNs());
           heard = true;
+        }
+        if (heard && map_cloud_) {
+          { std::lock_guard<std::mutex> lock(pose_mutex_); }                   // (the publishing thread has either seen this pose or is waiting from here on)
+          cv_pose_.notify_all();
         }
         if (!heard || !holds_) continue;
         { std::lock_guard<std::mutex> lock(pub_mutex_); }                      // (the publishing thread has either seen this pose or is waiting from here on)
@@ -988,6 +1081,15 @@ void DepthEstimation::PoseLoop() {
   } catch (const std::exception& e) {                                          // without poses no cloud waits
     if (rclcpp::ok()) RCLCPP_ERROR(get_logger(), "wait_for_pose: /tf cannot be read any more: %s. The clouds do not wait for a pose", e.what());
   }
+}
+
+// Is this frame another drone's? One of other_drones, or (auto) the cloud's own frame with another number
+bool DepthEstimation::IsOtherDrone(const std::string& frame) const {
+  if (frame == frame_id_) return false;
+  std::lock_guard<std::mutex> lock(map_mutex_);
+  if (!drones_auto_) return std::find(drone_frames_.begin(), drone_frames_.end(), frame) != drone_frames_.end();
+  if (frame.size() <= drone_stem_.size() || frame.compare(0, drone_stem_.size(), drone_stem_) != 0) return false;
+  return std::all_of(frame.begin() + static_cast<std::ptrdiff_t>(drone_stem_.size()), frame.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
 }
 
 // What the poses are like: into the log when it changes, at most every 5 s, and on /diagnostics once per second
@@ -1039,11 +1141,89 @@ void DepthEstimation::Publish(const Prepared& in, const F7Pipeline::Output& all,
   });
   std::array<float*, 4> at{}, safe_at{};
   for (int k = 0; k < 4; ++k) { at[k] = xyz_[k].data(); safe_at[k] = want_safe ? safe_xyz_[k].data() : nullptr; }
-  cloud_->Thin(cloud_opt_, at, safe_at, &points, &safe);
-  if (in.black || weak) {   // these sides get keep points (all in one call: where two of them overlap a voxel must not get twice as many), in the window of the first such camera
-    int first = 0;
-    while (!((in.black | weak) >> first & 1u)) ++first;
-    points[first] += covered_.Points(in.black, weak, xyz_[first].data() + 3 * points[first], CloudBuilder::kMost - points[first]);
+  // The cloud for a map of voxels (map_cloud.hpp): with the pose of this set's stamp. It comes about 10 ms after its stamp, so it is there as a rule; else a short wait
+  bool mapped = false;
+  size_t map_points = 0;
+  if (map_cloud_) {
+    const int64_t stamp = Ns(in.stamp);
+    MapPose pose;
+    bool same_frame;
+    { std::lock_guard<std::mutex> lock(map_mutex_); same_frame = frame_id_ == map_frame_; }
+    if (same_frame) {                                                           // the cloud is in the map's own frame: no pose to look for
+      for (int k = 0; k < 9; ++k) pose.R[k] = k % 4 == 0 ? 1.0 : 0.0;
+      pose.t[0] = pose.t[1] = pose.t[2] = 0;
+      mapped = true;
+    } else {
+      mapped = store_.At(frame_id_, stamp, &pose);
+    }
+    // With wait_for_pose (a pose source that is later than the cloud, e.g. an odometry with 10 poses per second) the cloud waits for its pose as long as it would be held
+    // for the map builder: it is the same pose
+    const double wait_ms = wait_for_pose_ ? std::max(map_wait_ms_, 1e-6 * static_cast<double>(PoseWait::kLongest)) : map_wait_ms_;
+    if (!mapped && wait_ms > 0 && store_.Newest(frame_id_) != INT64_MIN && stamp - store_.Newest(frame_id_) < PoseWait::kFar) {
+      std::unique_lock<std::mutex> lock(pose_mutex_);
+      cv_pose_.wait_for(lock, std::chrono::microseconds(static_cast<int64_t>(1000 * wait_ms)), [&] { return stop_.load() || store_.Newest(frame_id_) >= stamp; });
+      lock.unlock();
+      mapped = store_.At(frame_id_, stamp, &pose);
+    }
+    if (!mapped && store_.Carried(frame_id_, stamp, kCarry, &pose)) {         // the pose is late (1 in 250 on a busy drone): carried on from the last two for 30 ms at most. A point 5 m
+      mapped = true;                                                           // away is then off by 2 to 4 cm as a rule (four-drone flight of 18 December 2026), so the single points
+      ++map_carried_;                                                          // stay alone in their voxels
+    }
+    if (mapped) {
+      MapCloudOptions opt;
+      { std::lock_guard<std::mutex> lock(map_mutex_); opt = map_opt_; }
+      stops_xyz_.clear();
+      cloud_->Split(at, &points, &stops_xyz_);
+      if (in.black || weak) {                                                   // the keep points of these sides end rays as well and must not mark: one per voxel of the map like every stop
+        const size_t before = stops_xyz_.size();
+        stops_xyz_.resize(before + 3 * covered_.most());
+        stops_xyz_.resize(before + 3 * covered_.Points(in.black, weak, stops_xyz_.data() + before, covered_.most()));
+      }
+      double zones[MapCloud::kMostZones][3];
+      int n_zones = 0;
+      drones_now_ = store_.Frames();
+      const double seconds = 1e-9 * static_cast<double>(stamp), clock = now().seconds();
+      for (const std::string& f : drones_now_) {
+        if (same_frame) break;                                                  // (a cloud in the map's own frame: where the drone itself stands is not known, so there is no line of sight)
+        if (n_zones >= static_cast<int>(MapCloud::kMostZones) || !IsOtherDrone(f) || !store_.Place(f, stamp, zones[n_zones])) continue;
+        if (tracked_.Cut(f, seconds, clock)) ++n_zones;                         // (a drone that relative localisation does not track now stays in the cloud, as in the map builder)
+        else ++map_untracked_;
+      }
+      MapCloud::Span span[4];
+      size_t readings = 0;
+      for (int k = 0; k < 4; ++k) { span[k] = {at[k], points[k]}; readings += points[k]; }
+      if (map_xyz_.size() < 3 * (readings + stops_xyz_.size() / 3)) map_xyz_.resize(3 * (readings + stops_xyz_.size() / 3));
+      MapCloud::Stats st;
+      map_points = map_stage_.Run(span, 4, stops_xyz_.data(), stops_xyz_.size() / 3, pose, zones, n_zones, opt, map_xyz_.data(), &st);
+      ++map_sorted_;
+      map_places_ += static_cast<uint64_t>(n_zones);
+      map_in_zone_ += st.in_zone;
+      map_single_ += st.single;
+    } else {
+      // No pose for this cloud. While poses come (the newest one is less than 0.3 s from the cloud's stamp) this one cloud is LEFT OUT: its points that only end rays could not be put
+      // one into a voxel, a map with small voxels would mark some of them, and such an obstacle in free air stays until other clouds have cleared it. The map misses one
+      // update of 25 a second. Without poses at all the clouds go out as they did before (thinned in the drone's own frame), and Report() says so
+      const int64_t newest = store_.Newest(frame_id_);
+      const bool flowing = newest != INT64_MIN && std::llabs(stamp - newest) < kFlowing;
+      if (verbose_ && newest != INT64_MIN)
+        RCLCPP_INFO_THROTTLE(get_logger(), Steady(), 2000, "map_cloud: a cloud %s: %.0f ms after its pictures the newest pose of '%s' is %.0f ms %s than they are",
+                             flowing ? "is left out" : "goes out unsorted", 1e-6 * static_cast<double>(now().nanoseconds() - stamp), frame_id_.c_str(),
+                             1e-6 * static_cast<double>(std::llabs(stamp - newest)), newest < stamp ? "older" : "newer");
+      if (flowing) {
+        ++map_left_out_;
+        Lost("the pose of '" + frame_id_ + "' for the stamp of the pictures does not come in time (map_cloud: such clouds are left out)");
+        return;
+      }
+      ++map_unsorted_;
+    }
+  }
+  if (!mapped) {
+    cloud_->Thin(cloud_opt_, at, safe_at, &points, &safe);
+    if (in.black || weak) {   // these sides get keep points (all in one call: where two of them overlap a voxel must not get twice as many), in the window of the first such camera
+      int first = 0;
+      while (!((in.black | weak) >> first & 1u)) ++first;
+      points[first] += (covered_far_ ? covered_unsorted_ : covered_).Points(in.black, weak, xyz_[first].data() + 3 * points[first], CloudBuilder::kMost - points[first]);
+    }
   }
   if (in.black) {
     std::string names;
@@ -1079,7 +1259,7 @@ void DepthEstimation::Publish(const Prepared& in, const F7Pipeline::Output& all,
     ++stat_.bad;
     return;
   }
-  const size_t total = points[0] + points[1] + points[2] + points[3];
+  const size_t total = mapped ? map_points : points[0] + points[1] + points[2] + points[3];
   // A map builder takes a direction without points for free space, so a camera that measures next to nothing has to be named
   std::string blind;
   for (int k = 0; k < 4; ++k) {
@@ -1113,7 +1293,12 @@ void DepthEstimation::Publish(const Prepared& in, const F7Pipeline::Output& all,
     pub_safe_->publish(cloud_msg_);
   }
   if (pub_combined_) {
-    join(xyz_, points);
+    if (mapped) {
+      FillCloud(cloud_msg_, in.stamp, frame_id_, map_points);
+      std::memcpy(cloud_msg_.data.data(), map_xyz_.data(), 12 * map_points);
+    } else {
+      join(xyz_, points);
+    }
     if (wait_for_pose_) {
       held_.push_back({std::move(cloud_msg_), in, tm, total, MsSince(t0), Clock::now()});
       if (!spare_.empty()) {
@@ -1510,6 +1695,18 @@ void DepthEstimation::Listen() {
   if (topic != map_topic_ || (!topic.empty() && mine->endpoint_gid() != map_gid_)) {
     sub_map_.reset();
     ask_.reset();
+    ask_map_.reset();
+    map_said_ = 0;
+    {                                                                          // what the map builder before had said about its drones and its map counts no longer
+      std::lock_guard<std::mutex> lock(map_mutex_);
+      ++drones_gen_;
+      drones_said_ = asked_drones_ = swarm_known_ = range_said_ = 0;
+      drones_applied_ = false;
+      swarm_said_.clear();
+      builder_frame_.clear();
+      if (drones_ask_) drone_frames_.clear();                                  // (no drone is taken out until the new one has said which)
+      if (gated_ask_) tracked_.Set({}, tracked_timeout_);
+    }
     cured_ = -1;
     pace_.Nobody();
     map_topic_ = topic;
@@ -1521,6 +1718,9 @@ void DepthEstimation::Listen() {
       found_at_ = SteadyNs();
       rclcpp::SubscriptionOptions o;
       o.callback_group = listen_group_;
+      // (the questions first: they need no type of the maps, and the next line throws where that type is not installed)
+      ask_ = create_client<rcl_interfaces::srv::ListParameters>(map_builder_ + "/list_parameters", rmw_qos_profile_services_default, listen_group_);
+      if (map_cloud_) ask_map_ = create_client<rcl_interfaces::srv::GetParameters>(map_builder_ + "/get_parameters", rmw_qos_profile_services_default, listen_group_);
       sub_map_ = create_generic_subscription(topic, type, rclcpp::QoS(10).reliability(mine->qos_profile().reliability()), [this](std::shared_ptr<rclcpp::SerializedMessage>) {
         const int64_t t = SteadyNs();
         const double gap = 1e-9 * static_cast<double>(t - map_at_);
@@ -1528,7 +1728,6 @@ void DepthEstimation::Listen() {
         map_at_ = t;
         pace_.Map(t);
       }, o);
-      ask_ = create_client<rcl_interfaces::srv::ListParameters>(map_builder_ + "/list_parameters", rmw_qos_profile_services_default, listen_group_);
     }
   }
   if ((several || twins) && cured_ >= 0) {                                                     // Two of them, or one that ended without a word (it stays in the lists for 20 s) and the one that was started after it:
@@ -1547,6 +1746,7 @@ void DepthEstimation::Listen() {
       if (listen_ && cured_ == 1) pace_.Allow();
     });
   }
+  AskMap();
   const MapPace::State s = pace_.Now();
   const int state = several ? 1 : topic.empty() ? (map_builder_.empty() ? 0 : 2) : !sub_map_ ? 0 : cured_ == 0 ? 7 : !listen_ || cured_ < 0 ? 0 : s.every ? 3 : s.why == MapPace::Why::kSlow ? 4
                   : s.why == MapPace::Why::kNotEach ? 5 : s.why == MapPace::Why::kNetwork && s.work_ms > s.most_ms ? 6 : 0;
@@ -1586,6 +1786,181 @@ void DepthEstimation::Listen() {
                         : state == 7 || state == 1 || twins || !sub_map_ ? diagnostic_msgs::msg::DiagnosticStatus::WARN : diagnostic_msgs::msg::DiagnosticStatus::OK;   // (no map, or nobody listens)
   msg.status[0].message = no_map_kind_ > 1 || (no_map_kind_ == 1 && topic.empty()) ? no_map_ : text;   // (once a map builder is there, what is known of it)
   pub_diagnostics_->publish(msg);
+}
+
+// The map builder is asked for its voxels (voxel_size, min_points_per_voxel), its frame (world_frame) and the size of its map (voxel_grid_range): the cloud is sorted into them
+// (map_cloud.hpp). Until it has answered, and when it has other names for them, the node's own map_voxel_size, map_min_points, map_frame, map_half_xy and map_half_z count.
+// (Each question apart: a map builder answers nothing at all when it does not know one of the names asked for. All of this runs in listen_group_, one call at a time.)
+void DepthEstimation::AskMap() {
+  if (!map_cloud_ || !ask_map_ || !ask_map_->service_is_ready()) return;
+  AskDrones();
+  using rcl_interfaces::msg::ParameterType;
+  using Future = rclcpp::Client<rcl_interfaces::srv::GetParameters>::SharedFuture;
+  const std::string who = map_builder_;
+  const int64_t t = SteadyNs();
+  if (range_said_ == 0 && t - range_asked_at_ >= 3000000000) {
+    range_asked_at_ = t;
+    auto request = std::make_shared<rcl_interfaces::srv::GetParameters::Request>();
+    request->names = {"voxel_grid_range"};
+    ask_map_->async_send_request(request, [this, who](Future answer) {
+      const auto& v = answer.get()->values;
+      std::lock_guard<std::mutex> lock(map_mutex_);
+      if (v.size() != 1 || v[0].type != ParameterType::PARAMETER_DOUBLE_ARRAY || v[0].double_array_value.size() != 3) {
+        range_said_ = 2;                                                       // it has no such size: the node's own numbers
+        return;
+      }
+      const auto& r = v[0].double_array_value;
+      if (!(r[0] > 0 && r[1] > 0 && r[2] > 0)) { range_said_ = 2; return; }
+      range_said_ = 1;
+      // half the map and 0.3 m more: the map's edges lie on whole voxels around the drone
+      double xy = 0.5 * std::max(r[0], r[1]) + 0.3, z = 0.5 * r[2] + 0.3;
+      const bool larger = xy > 12 || z > 6;
+      xy = std::min(12.0, std::max(1.0, xy));
+      z = std::min(6.0, std::max(0.5, z));
+      if (std::fabs(xy - map_opt_.half_xy) < 0.05 && std::fabs(z - map_opt_.half_z) < 0.05) return;
+      map_opt_.half_xy = xy;
+      map_opt_.half_z = z;
+      const bool cut = MapCloud::Fit(&map_opt_);
+      xy = map_opt_.half_xy;
+      z = map_opt_.half_z;
+      if (larger || cut)
+        RCLCPP_WARN(get_logger(), "map_cloud: the map of %s is %.0f x %.0f x %.0f m, more than this node sorts (%.1f m to the sides, %.1f m up and down). Beyond that the points that only end "
+                    "rays are thinned in the drone's own frame, and a map with small voxels marks some of them", who.c_str(), r[0], r[1], r[2], xy, z);
+      else
+        RCLCPP_INFO(get_logger(), "map_cloud: the map of %s is %.0f x %.0f x %.0f m: the cloud is sorted up to %.1f m to the sides and %.1f m up and down (map_half_xy, map_half_z)", who.c_str(),
+                    r[0], r[1], r[2], xy, z);
+    });
+  }
+  if (map_said_ != 0 || t - map_asked_at_ < 3000000000) return;
+  map_asked_at_ = t;
+  ask_map_->prune_requests_older_than(std::chrono::system_clock::now() - std::chrono::seconds(60));
+  auto request = std::make_shared<rcl_interfaces::srv::GetParameters::Request>();
+  request->names = {"voxel_size", "min_points_per_voxel", "world_frame"};
+  ask_map_->async_send_request(request, [this, who](Future answer) {
+    const auto& v = answer.get()->values;
+    const bool size = v.size() == 3 && v[0].type == ParameterType::PARAMETER_DOUBLE && v[0].double_value >= 0.02 && v[0].double_value <= 1;
+    const bool count = v.size() == 3 && v[1].type == ParameterType::PARAMETER_INTEGER && v[1].integer_value >= 1 && v[1].integer_value <= 255;
+    const bool frame = v.size() == 3 && v[2].type == ParameterType::PARAMETER_STRING && !v[2].string_value.empty();
+    std::lock_guard<std::mutex> lock(map_mutex_);
+    if (!size || !count) {
+      map_said_ = 2;
+      RCLCPP_WARN(get_logger(), "map_cloud: the map builder %s does not say its voxel_size and min_points_per_voxel. The cloud is sorted into voxels of %.2f m with %d points for an obstacle "
+                  "(map_voxel_size, map_min_points): set them to the map builder's values", who.c_str(), map_opt_.voxel, map_opt_.min_points);
+      return;
+    }
+    const bool other = std::fabs(v[0].double_value - map_opt_.voxel) > 1e-6 || v[1].integer_value != map_opt_.min_points || (frame && v[2].string_value != map_frame_);
+    map_opt_.voxel = v[0].double_value;
+    map_opt_.min_points = static_cast<int>(v[1].integer_value);
+    if (frame) map_frame_ = v[2].string_value;
+    map_said_ = 1;
+    if (MapCloud::Fit(&map_opt_))
+      RCLCPP_WARN(get_logger(), "map_cloud: so many voxels of %.2f m cannot be sorted: only %.1f m to the sides and %.1f m up and down are", map_opt_.voxel, map_opt_.half_xy, map_opt_.half_z);
+    if (other)
+      RCLCPP_WARN(get_logger(), "map_cloud: the map builder %s has voxels of %.2f m, %d points for an obstacle, frame '%s': the cloud is sorted into THESE from now on. Put them into "
+                  "map_voxel_size, map_min_points and map_frame, so that the first clouds fit as well (the keep points of a covered camera stay at the pitch of the start)", who.c_str(),
+                  map_opt_.voxel, map_opt_.min_points, map_frame_.c_str());
+    else
+      RCLCPP_INFO(get_logger(), "map_cloud: the map builder %s has voxels of %.2f m, %d points for an obstacle, frame '%s': as set here", who.c_str(), map_opt_.voxel, map_opt_.min_points,
+                  map_frame_.c_str());
+    if (map_opt_.min_points < 2)
+      RCLCPP_WARN(get_logger(), "map_cloud: the map builder %s takes ONE point in a voxel for an obstacle (min_points_per_voxel): it marks every point that shall only end its rays, and no "
+                  "sorting helps. Set it to 2 or more", who.c_str());
+  });
+}
+
+// The map builder is asked which drones it cuts out of the cloud (swarm_frames, without its own agent_frame), and which of them only while relative localisation tracks them
+// (gated_frames, announced on tracked_topic): the node takes the same drones out, by the same rule (tracked_drones.hpp), and no other one: a reading in a zone cannot mark any more,
+// so a drone that the map builder leaves in the cloud must stay in it here. Three questions (see AskMap); answers that do not come are asked for again after 3 s
+void DepthEstimation::AskDrones() {
+  int gen;
+  {
+    std::lock_guard<std::mutex> lock(map_mutex_);
+    if (drones_said_ != 0 || !(drones_ask_ || gated_ask_ || tracked_ask_)) return;
+    if (asked_drones_ > 0 && SteadyNs() - drones_asked_at_ < 3000000000) return;
+    asked_drones_ = 3;
+    drones_asked_at_ = SteadyNs();
+    gen = ++drones_gen_;                                                        // (an answer to an earlier round, or of the map builder before, counts no longer)
+  }
+  using rcl_interfaces::msg::ParameterType;
+  using Future = rclcpp::Client<rcl_interfaces::srv::GetParameters>::SharedFuture;
+  const std::string who = map_builder_;
+  // its swarm_frames without its own frame are the drones it cuts out, also when that is none (the two answers come in any order)
+  const auto apply = [this, who] {
+    if (!drones_ask_ || swarm_known_ != 1) return;
+    std::vector<std::string> frames;
+    std::string names;
+    for (const std::string& f : swarm_said_)
+      if (f != frame_id_ && f != builder_frame_ && !f.empty()) { frames.push_back(f); names += (names.empty() ? "'" : ", '") + f + "'"; }
+    if (drones_applied_ && frames == drone_frames_) return;
+    drone_frames_ = frames;
+    drones_applied_ = true;
+    if (names.empty())
+      RCLCPP_INFO(get_logger(), "map_cloud: the map builder %s cuts no drone out of the cloud (its swarm_frames names none): this node takes none out either", who.c_str());
+    else
+      RCLCPP_INFO(get_logger(), "map_cloud: the map builder %s cuts out the drones %s (its swarm_frames): these are the other drones here as well", who.c_str(), names.c_str());
+  };
+  auto swarm = std::make_shared<rcl_interfaces::srv::GetParameters::Request>();
+  swarm->names = {"swarm_frames"};
+  ask_map_->async_send_request(swarm, [this, apply, gen, who](Future answer) {
+    const auto& v = answer.get()->values;
+    std::lock_guard<std::mutex> lock(map_mutex_);
+    if (gen != drones_gen_) return;
+    if (--asked_drones_ == 0) drones_said_ = 1;
+    if (v.size() == 1 && v[0].type == ParameterType::PARAMETER_STRING_ARRAY) {
+      swarm_said_ = v[0].string_array_value;
+      swarm_known_ = 1;
+      apply();
+    } else if (swarm_known_ == 0) {
+      swarm_known_ = 2;
+      if (drones_ask_)
+        RCLCPP_WARN(get_logger(), "map_cloud: the map builder %s does not say which drones it cuts out of the cloud (it has no swarm_frames): NO drone is taken out by this node. Name "
+                    "them in other_drones if they are to be", who.c_str());
+    }
+  });
+  auto own = std::make_shared<rcl_interfaces::srv::GetParameters::Request>();
+  own->names = {"agent_frame"};
+  ask_map_->async_send_request(own, [this, apply, gen](Future answer) {
+    const auto& v = answer.get()->values;
+    std::lock_guard<std::mutex> lock(map_mutex_);
+    if (gen != drones_gen_) return;
+    if (--asked_drones_ == 0) drones_said_ = 1;
+    if (v.size() == 1 && v[0].type == ParameterType::PARAMETER_STRING) builder_frame_ = v[0].string_value;
+    apply();
+  });
+  auto gated = std::make_shared<rcl_interfaces::srv::GetParameters::Request>();
+  gated->names = {"gated_frames", "tracked_topic", "tracked_timeout_s"};
+  ask_map_->async_send_request(gated, [this, who, gen](Future answer) {
+    const auto& v = answer.get()->values;
+    std::string topic, names;
+    {
+      std::lock_guard<std::mutex> lock(map_mutex_);
+      if (gen != drones_gen_) return;
+      if (--asked_drones_ == 0) drones_said_ = 1;
+      if (v.size() != 3) return;                                               // a map builder without gated drones: every drone of its list is always cut out
+      if (gated_ask_ && v[0].type == ParameterType::PARAMETER_STRING_ARRAY) {
+        const std::vector<std::string>& frames = v[0].string_array_value;
+        if (v[2].type == ParameterType::PARAMETER_DOUBLE && v[2].double_value > 0) tracked_timeout_ = v[2].double_value;
+        tracked_.Set(frames, tracked_timeout_);
+        for (const std::string& f : frames) names += (names.empty() ? "'" : ", '") + f + "'";
+      }
+      if (tracked_ask_ && v[1].type == ParameterType::PARAMETER_STRING) topic = v[1].string_value;
+      if (!names.empty())
+        RCLCPP_INFO(get_logger(), "map_cloud: the map builder %s cuts out %s only while relative localisation tracks them (its gated_frames%s%s%s): so does this node. A drone that is not "
+                    "tracked stays in the cloud and stands in the map as an obstacle", who.c_str(), names.c_str(), topic.empty() ? "; NO tracked_topic: never" : ", announced on '",
+                    topic.c_str(), topic.empty() ? "" : "'");
+    }
+    if (!topic.empty()) ListenTracked(topic);
+  });
+}
+
+// The list of the drones that relative localisation tracks now (std_msgs/String, as the map builder reads it)
+void DepthEstimation::ListenTracked(const std::string& topic) {
+  std::lock_guard<std::mutex> lock(map_mutex_);
+  if (sub_tracked_ && topic == sub_tracked_->get_topic_name()) return;
+  rclcpp::SubscriptionOptions o;
+  o.callback_group = listen_group_;
+  sub_tracked_ = create_subscription<std_msgs::msg::String>(topic, rclcpp::QoS(10), [this](std_msgs::msg::String::ConstSharedPtr m) { tracked_.Heard(m->data, now().seconds()); }, o);
+  tracked_topic_ = topic;
 }
 
 // Four times per second: does the map builder still send maps while clouds go out? The planner flies on with the last map, and no other program says so
@@ -1638,6 +2013,27 @@ void DepthEstimation::Report() {
   if (s.sets_in == 0) return;                                                  // (Watch() has said it)
   if (!slow_reason_.empty())
     RCLCPP_WARN_THROTTLE(get_logger(), Steady(), 60000, "Network f8 runs because %s cannot: %s", name_.c_str(), slow_reason_.c_str());
+  if (map_cloud_) {                                                            // the cloud for a map of voxels: how many clouds had their pose
+    const uint64_t sorted = map_sorted_.exchange(0), unsorted = map_unsorted_.exchange(0), places = map_places_.exchange(0), in_zone = map_in_zone_.exchange(0), single = map_single_.exchange(0);
+    const uint64_t carried = map_carried_.exchange(0), untracked = map_untracked_.exchange(0), left_out = map_left_out_.exchange(0);
+    if (left_out > 0 && 20 * left_out >= sorted + unsorted + left_out)
+      RCLCPP_WARN_THROTTLE(get_logger(), Steady(), 30000, "map_cloud: %lu of the last %lu clouds were LEFT OUT, because the pose of '%s' for their stamp had not come %.0f ms after they were "
+                           "finished and its newest pose was more than %.0f ms older. Do the poses on /tf come late or in bursts?", static_cast<unsigned long>(left_out),
+                           static_cast<unsigned long>(sorted + unsorted + left_out), frame_id_.c_str(),
+                           wait_for_pose_ ? std::max(map_wait_ms_, 1e-6 * static_cast<double>(PoseWait::kLongest)) : map_wait_ms_, 1e-6 * kCarry);
+    std::string frame;
+    { std::lock_guard<std::mutex> lock(map_mutex_); frame = map_frame_; }
+    if (unsorted > 0 && 10 * unsorted >= sorted + unsorted)
+      RCLCPP_WARN_THROTTLE(get_logger(), Steady(), 30000,
+                           "map_cloud: NO POSE of '%s' in '%s' on /tf for %lu of the last %lu clouds (within %.0f ms of their end). Their points that only end rays are thinned in cells of the drone's "
+                           "own frame, and a map with small voxels MARKS SOME OF THEM AS OBSTACLES; other drones are not taken out here. Is the drone's pose sent, with this frame as its parent "
+                           "(map_frame)? (docs/map_cloud.md)", frame_id_.c_str(), frame.c_str(), static_cast<unsigned long>(unsorted), static_cast<unsigned long>(sorted + unsorted), map_wait_ms_);
+    if (verbose_ && sorted)
+      RCLCPP_INFO(get_logger(), "map_cloud: %lu of %lu clouds sorted into the map's voxels (%lu of them with a pose that was carried on; %lu more left out for want of a pose; %.0f single points "
+                  "a cloud); other drones taken out: %.1f a cloud, %.0f readings in their zones a cloud; drones left in because they are not tracked: %.1f a cloud",
+                  static_cast<unsigned long>(sorted), static_cast<unsigned long>(sorted + unsorted), static_cast<unsigned long>(carried), static_cast<unsigned long>(left_out),
+                  static_cast<double>(single) / sorted, static_cast<double>(places) / sorted, static_cast<double>(in_zone) / sorted, static_cast<double>(untracked) / sorted);
+  }
   if (!verbose_ || s.sets_out == 0) return;
   const double n = static_cast<double>(s.sets_out);
   const std::string left = s.left_out ? ", " + std::to_string(s.left_out) + (f10_ ? " left out (max_rate, or no time for them)" : " left out by max_rate") : "";

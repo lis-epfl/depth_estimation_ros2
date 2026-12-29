@@ -2196,6 +2196,24 @@ void CloudBuilder::ThinWindow(int k, const CloudOptions& opt, float* xyz, float*
   s.clear();
 }
 
+void CloudBuilder::Split(const std::array<float*, 4>& xyz, std::array<size_t, 4>* points, std::vector<float>* stops) const {
+  for (int k = 0; k < 4; ++k) {
+    std::vector<Sparse>& s = sparse_[k];
+    float* p = xyz[k];
+    const size_t n = (*points)[k], gone = s.size();
+    for (size_t g = 0; g < gone; ++g) {
+      const float* q = p + 3 * static_cast<size_t>(s[g].at);
+      stops->insert(stops->end(), q, q + 3);
+    }
+    for (size_t g = 0; g < gone; ++g) {                                        // moves up what lies between two that go (they stand in the order of the pixels)
+      const size_t from = static_cast<size_t>(s[g].at) + 1, to = g + 1 < gone ? s[g + 1].at : n;
+      std::memmove(p + 3 * (from - 1 - g), p + 3 * from, 3 * (to - from) * sizeof(float));
+    }
+    (*points)[k] = n - gone;
+    s.clear();
+  }
+}
+
 void CloudBuilder::Thin(const CloudOptions& opt, const std::array<float*, 4>& xyz, const std::array<float*, 4>& safe_xyz, std::array<size_t, 4>* points, std::array<size_t, 4>* safe_points) const {
   EmptyCells();
   for (int k = 0; k < 4; ++k) {

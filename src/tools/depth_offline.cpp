@@ -38,6 +38,9 @@
 // --second-look (with --models): the fast engine for five pairs per run (docs/how_it_works.md). Its place comes from the set before in
 //   the list: a set that stands alone has to be given twice.
 // --fast-decode (with the fast engine): the images through the package's own JPEG decoder, as with the node's parameter fast_decode; the outputs are the same.
+// --map-poses FILE (with --cloud node): the cloud for a map of voxels, as the node makes it when it knows its pose (map_cloud.hpp, docs/map_builder.md). One line per set of the list:
+//   "x y z qx qy qz qw" = the cloud's frame in the map's frame at the set's stamp, then "x y z" for every other drone whose place is known (map frame); "-" = no pose (the cloud as without).
+//   --map-voxel 0.1 --map-min-points 2 --map-half-xy 5.3 --map-half-z 2.3 --zone-side 0.35 --zone-along 0.35 --zone-d2 0.05: the node's parameters of these names.
 // --mode f7|refine|refine4 --models DIR (round 34): the node's depth modes (F7Pipeline::ApplyMode; model files in DIR; the engine is still
 //   --engine: the t6s engine for refine4). Refinement 4's parts one by one: --side-model FILE (scripts/export_side.py; needs --refine-model
 //   and --protect-model), --pass2-tau T, --band-stop, --seg-ratio R; --refine4-debug keeps copies after its steps (--dump r4_c5,r4_mask,
@@ -79,6 +82,7 @@
 #include "depth_estimation_ros2/calibration_watch.hpp"
 #include "depth_estimation_ros2/covered_camera.hpp"
 #include "depth_estimation_ros2/f7_pipeline.hpp"
+#include "depth_estimation_ros2/map_cloud.hpp"
 #include "depth_estimation_ros2/workers.hpp"
 
 using namespace depth_estimation;
@@ -471,7 +475,7 @@ int main(int argc, char** argv) {
     cl.rule.near_range = std::stof(get("safe-near", "4"));    // 0: an uncertain near reading gives no point
     cl.sure_rule = pipe.Probabilities() && po.safe_share > 0.f && cl.safe_fill_radius > 0;   // the network says itself where an uncertain ray may end (sure_or_safe.hpp)
     cl.sure.near_range = cl.rule.near_range;
-    cl.sure.support = std::stoi(get("safe-support", "6"));
+    cl.sure.support = std::stoi(get("safe-support", std::to_string(SureRule().support)));   // as the node: so many of its 24 neighbours must confirm an uncertain near reading (was left at 6 until 2026-12-25)
     cl.sure.around = std::stoi(get("safe-around", "8"));       // 0: the network's safe value alone ends the ray
     cl.sure.company = std::stoi(get("safe-company", std::to_string(SureRule().company)));   // so many of its 24 neighbours must end as near as a stop; 0: every stop stays
     cl.rule.near_trust = std::stof(get("safe-near-trust", "0.10"));
@@ -486,11 +490,11 @@ int main(int argc, char** argv) {
     cl.sparse_edge = get("safe-sparse-edge", "true") == "true";
     cl.sparse_weak = get("safe-sparse-weak", "false") == "true";
     cl.sparse_fill = get("safe-sparse-fill", "false") == "true";
-    CoveredCamera cover;
+    CoveredCamera cover, cover_map;   // cover_map: the keep points for the cloud of the map's voxels, at the pitch of those voxels as in the node
     const double covered_voxel = std::stod(part("covered-voxel", "0", f9 ? "0.2" : "0"));
+    std::array<const uint8_t*, 4> mask{};
+    std::vector<ViewCone> views;
     if (covered_voxel > 0) {
-      std::array<const uint8_t*, 4> mask;
-      std::vector<ViewCone> views;
       for (int k = 0; k < 4; ++k) {
         mask[k] = keep[k].empty() ? nullptr : keep[k].data;
         ViewCone c;
@@ -501,6 +505,56 @@ int main(int argc, char** argv) {
       if (a.count("covered-cones")) views = MeasuredView(rig, mask, std::stoi(a["covered-cones"]));
       cover.Init(rig, views, mask, covered_voxel);
     }
+    // The cloud for a map of voxels: the poses of the sets
+    struct MapSet {
+      bool known = false;
+      MapPose pose;
+      std::vector<std::array<double, 3>> zones;
+    };
+    std::vector<MapSet> map_sets;
+    MapCloudOptions map_opt;
+    MapCloud map_cloud;
+    if (a.count("map-poses")) {
+      if (form != "node") throw std::runtime_error("--map-poses needs --cloud node");
+      if (!(cl.sparse_cell > 0.f)) throw std::runtime_error("--map-poses needs sparse points (--safe-sparse above 0)");
+      map_opt.voxel = std::stod(get("map-voxel", "0.1"));
+      map_opt.min_points = std::stoi(get("map-min-points", "2"));
+      map_opt.half_xy = std::stod(get("map-half-xy", "5.3"));
+      map_opt.half_z = std::stod(get("map-half-z", "2.3"));
+      map_opt.zone_side = std::stod(get("zone-side", "0.35"));
+      map_opt.zone_along = std::stod(get("zone-along", "0.35"));
+      map_opt.zone_d2 = std::stod(get("zone-d2", "0.05"));
+      if (!(map_opt.voxel >= 0.02 && map_opt.voxel <= 1) || map_opt.min_points < 1 || map_opt.min_points > 255) throw std::runtime_error("--map-voxel must be 0.02 to 1 m, --map-min-points 1 to 255");
+      if (!(map_opt.half_xy >= 1 && map_opt.half_xy <= 12 && map_opt.half_z >= 0.5 && map_opt.half_z <= 6)) throw std::runtime_error("--map-half-xy must be 1 to 12 m, --map-half-z 0.5 to 6 m");
+      if (!(map_opt.zone_side >= 0 && map_opt.zone_side <= 2 && map_opt.zone_along >= 0 && map_opt.zone_along <= 2 && map_opt.zone_d2 >= 0 && map_opt.zone_d2 <= 0.5))
+        throw std::runtime_error("--zone-side and --zone-along must be 0 to 2 m, --zone-d2 0 to 0.5 per m");
+      if (MapCloud::Fit(&map_opt)) std::printf("map cloud: so many voxels cannot be sorted: only %.1f m to the sides and %.1f m up and down are\n", map_opt.half_xy, map_opt.half_z);
+      if (covered_voxel > 0) cover_map.Init(rig, views, mask, std::min(covered_voxel, map_opt.voxel));
+      std::ifstream f(a["map-poses"]);
+      std::string line;
+      while (std::getline(f, line)) {
+        MapSet m;
+        std::istringstream in(line);
+        std::vector<double> v;
+        for (double x; in >> x;) v.push_back(x);
+        if (v.size() >= 7 && (v.size() - 7) % 3 == 0) {
+          const double n = std::sqrt(v[3] * v[3] + v[4] * v[4] + v[5] * v[5] + v[6] * v[6]), x = v[3] / n, y = v[4] / n, z = v[5] / n, w = v[6] / n;
+          if (!(n > 1e-9) || !std::isfinite(n) || !std::isfinite(v[0] + v[1] + v[2]))
+            throw std::runtime_error("--map-poses: line " + std::to_string(map_sets.size() + 1) + " holds a quaternion of length zero or a number that is none");
+          const double R[9] = {1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w), 2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w), 2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)};
+          std::copy(R, R + 9, m.pose.R);
+          std::copy(v.begin(), v.begin() + 3, m.pose.t);
+          for (size_t k = 7; k < v.size(); k += 3) m.zones.push_back({v[k], v[k + 1], v[k + 2]});
+          m.known = true;
+        } else if (line.find('-') == std::string::npos || !v.empty()) {
+          throw std::runtime_error("--map-poses: line " + std::to_string(map_sets.size() + 1) + " is neither a pose (7 numbers and 3 per other drone) nor \"-\"");
+        }
+        map_sets.push_back(m);
+      }
+      if (map_sets.size() != sets.size()) throw std::runtime_error("--map-poses has " + std::to_string(map_sets.size()) + " lines, the list has " + std::to_string(sets.size()) + " sets");
+    }
+    std::array<std::vector<float>, 4> win_xyz;
+    std::vector<float> stops_xyz;
     const auto dumps = Split(get("dump", ""), ',');
     uint8_t* pieces = cpu_pieces ? pipe.AllocPieces() : nullptr;
     uint8_t* imgbuf = cpu_pieces ? nullptr : pipe.AllocImages();
@@ -598,12 +652,42 @@ int main(int argc, char** argv) {
         const double t2 = Now();
         xyz.clear();
         size_t n = 0;
-        cloud.PrepareSafe(o, cl);   // safe cloud: the four windows in four threads (no-op when it is off)
-        for (int k = 0; k < 4; ++k) n += cloud.Append(k, o, cl, &xyz);
-        if (black || weak) {
-          xyz.resize(3 * (n + cover.most()));
-          n += cover.Points(black, weak, xyz.data() + 3 * n, cover.most());
+        const size_t set_index = si;
+        if (!map_sets.empty() && map_sets[set_index].known) {   // the cloud for a map of voxels, as the node makes it with a pose (map_cloud.hpp)
+          const MapSet& ms = map_sets[set_index];
+          std::array<float*, 4> at{};
+          std::array<size_t, 4> points{};
+          for (int k = 0; k < 4; ++k) {
+            win_xyz[k].resize(3 * CloudBuilder::kMost);
+            at[k] = win_xyz[k].data();
+            points[k] = cloud.Window(k, o, cl, at[k]);
+          }
+          stops_xyz.clear();
+          cloud.Split(at, &points, &stops_xyz);
+          if (black || weak) {                                   // the keep points of a covered side end rays as well, and must not mark
+            const size_t before = stops_xyz.size();
+            stops_xyz.resize(before + 3 * cover_map.most());
+            stops_xyz.resize(before + 3 * cover_map.Points(black, weak, stops_xyz.data() + before, cover_map.most()));
+          }
+          MapCloud::Span span[4];
+          size_t readings = 0;
+          for (int k = 0; k < 4; ++k) { span[k] = {at[k], points[k]}; readings += points[k]; }
+          xyz.resize(3 * (readings + stops_xyz.size() / 3));
+          std::vector<double> zones;
+          for (const auto& z : ms.zones) zones.insert(zones.end(), z.begin(), z.end());
+          MapCloud::Stats mst;
+          n = map_cloud.Run(span, 4, stops_xyz.data(), stops_xyz.size() / 3, ms.pose, reinterpret_cast<const double(*)[3]>(zones.data()), static_cast<int>(ms.zones.size()), map_opt, xyz.data(), &mst);
           xyz.resize(3 * n);
+          if (it == 0) std::printf("%s: map cloud: %zu readings (%zu in the zones of %zu other drones), %zu stops -> %zu readings that may mark + %zu single points\n", S.out.c_str(), mst.readings, mst.in_zone,
+                                   ms.zones.size(), mst.stops_in, mst.marking, n - mst.marking);
+        } else {
+          cloud.PrepareSafe(o, cl);   // safe cloud: the four windows in four threads (no-op when it is off)
+          for (int k = 0; k < 4; ++k) n += cloud.Append(k, o, cl, &xyz);
+          if (black || weak) {
+            xyz.resize(3 * (n + cover.most()));
+            n += cover.Points(black, weak, xyz.data() + 3 * n, cover.most());
+            xyz.resize(3 * n);
+          }
         }
         const double t3 = Now();
         if (it > 0) {
